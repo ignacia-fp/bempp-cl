@@ -27,6 +27,32 @@ def test_laplace_operators(points, operator, space_type):
     operator(space, points).evaluate(fun)
 
 
+@pytest.mark.parametrize(
+    ("operator", "args", "expected_dtype"),
+    [
+        (laplace.single_layer, (), np.dtype("float32")),
+        (helmholtz.single_layer, (2.5,), np.dtype("complex64")),
+    ],
+)
+def test_numba_potential_single_precision_dtype(points, operator, args, expected_dtype):
+    """Numba potential outputs should follow the requested precision."""
+    grid = bempp_cl.api.shapes.regular_sphere(0)
+    space = function_space(grid, "DP", 0)
+    fun = bempp_cl.api.GridFunction(
+        space, coefficients=np.random.rand(space.global_dof_count).astype(np.float32)
+    )
+
+    result = operator(
+        space,
+        points,
+        *args,
+        device_interface="numba",
+        precision="single",
+    ).evaluate(fun)
+
+    assert result.dtype == expected_dtype
+
+
 @pytest.mark.parametrize("operator", [helmholtz.single_layer, helmholtz.double_layer])
 @pytest.mark.parametrize("space_type", scalar_spaces)
 @pytest.mark.parametrize("wavenumber", [2.5, 2.5 + 1j])

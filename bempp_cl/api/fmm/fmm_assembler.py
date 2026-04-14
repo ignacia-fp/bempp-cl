@@ -6,6 +6,11 @@ import numpy as _np
 
 _FMM_CACHE = {}
 _FMM_POTENTIAL_CACHE = {}
+_POINT_MAP_CACHE = {}
+_NORMALS_CACHE = {}
+_P1_CURL_CACHE = {}
+_RWG_BASIS_CACHE = {}
+_RWG_DIV_CACHE = {}
 
 
 def get_mode_from_operator_identifier(identifier):
@@ -24,15 +29,83 @@ def get_mode_from_operator_identifier(identifier):
         raise ValueError("Unknown identifier string.")
 
 
-def get_fmm_interface(domain, dual_to_range, mode, wavenumber, parameters=None, device_interface=None):
-    """Get an Fmm instance."""
+def _resolve_backend(parameters, backend="auto"):
+    """Resolve the requested backend against the available FMM libraries."""
     import bempp_cl.api
-
-    global _FMM_CACHE
 
     parameters = bempp_cl.api.assign_parameters(parameters)
 
+    if backend in (None, "auto", "fmm"):
+        backend = parameters.fmm.backend
+
+    return bempp_cl.api.select_fmm_backend(backend)
+
+
+def _operator_result_dtype(operator_descriptor):
+    """Return the externally visible dtype for an operator descriptor."""
+    from bempp_cl.api.utils.helpers import get_type
+
+    types = get_type(operator_descriptor.precision)
+    return types.complex if operator_descriptor.is_complex else types.real
+
+
+def _get_wavenumber(mode, options):
+    """Return the physical wavenumber for an FMM mode/options pair."""
+    if mode == "laplace":
+        return None
+    if mode == "helmholtz":
+        return options[0] + 1j * options[1]
+    if mode == "modified_helmholtz":
+        return options[0]
+    raise ValueError(f"Unknown value {mode} for `mode`.")
+
+
+def _transpose_identifier(identifier):
+    """Return the identifier of the transposed boundary operator."""
+    if "maxwell_electric_field" in identifier or "maxwell_magnetic_field" in identifier:
+        return identifier
+    if "adjoint_double_layer" in identifier:
+        return identifier.replace("adjoint_double_layer", "double_layer", 1)
+    if "double_layer" in identifier:
+        return identifier.replace("double_layer", "adjoint_double_layer", 1)
+    if "single_layer" in identifier or "hypersingular" in identifier:
+        return identifier
+    raise NotImplementedError(f"FMM transpose matvec is not implemented for '{identifier}'.")
+
+
+class _WeakFormView(object):
+    """Minimal boundary-operator wrapper exposing a fixed weak form."""
+
+    def __init__(self, weak_form):
+        """Store the weak form."""
+        self._weak_form = weak_form
+
+    def weak_form(self):
+        """Return the stored weak form."""
+        return self._weak_form
+
+
+def _replace_descriptor(operator_descriptor, **kwargs):
+    """Return a descriptor-like object with updated fields."""
+    if hasattr(operator_descriptor, "_replace"):
+        return operator_descriptor._replace(**kwargs)
+
+    values = dict(operator_descriptor.__dict__)
+    values.update(kwargs)
+    return type(operator_descriptor)(**values)
+
+
+def get_fmm_interface(domain, dual_to_range, mode, wavenumber, parameters=None, device_interface=None, backend="auto"):
+    """Get an Fmm instance."""
+    global _FMM_CACHE
+
+    import bempp_cl.api
+
+    parameters = bempp_cl.api.assign_parameters(parameters)
+    backend = _resolve_backend(parameters, backend)
+
     key = (
+        backend,
         domain.grid.id,
         dual_to_range.grid.id,
         mode,
@@ -44,9 +117,14 @@ def get_fmm_interface(domain, dual_to_range, mode, wavenumber, parameters=None, 
     interface = _FMM_CACHE.get(key, None)
 
     if interface is None:
-        from bempp_cl.api.fmm.exafmm import ExafmmInterface
+        if backend == "exafmm":
+            from bempp_cl.api.fmm.exafmm import ExafmmInterface as InterfaceClass
+        elif backend == "kifmm":
+            from bempp_cl.api.fmm.kifmm import KifmmInterface as InterfaceClass
+        else:
+            raise ValueError(f"Unknown FMM backend '{backend}'.")
 
-        interface = ExafmmInterface.from_grid(
+        interface = InterfaceClass.from_grid(
             domain.grid,
             mode,
             wavenumber=wavenumber,
@@ -61,37 +139,58 @@ def get_fmm_interface(domain, dual_to_range, mode, wavenumber, parameters=None, 
     return interface
 
 
-def get_fmm_potential_interface(space, points, mode, wavenumber):
+def get_fmm_potential_interface(space, points, mode, wavenumber, parameters=None, backend="auto"):
     """Get an Fmm potential instance."""
-    import bempp_cl.api
-
     global _FMM_POTENTIAL_CACHE
 
+    import bempp_cl.api
+
+    parameters = bempp_cl.api.assign_parameters(parameters)
+    backend = _resolve_backend(parameters, backend)
     points_hash = hash(points.data.tobytes())
 
-    key = (space.grid.id, points_hash, mode, wavenumber)
+    key = (backend, space.grid.id, points_hash, mode, wavenumber, parameters.fmm.expansion_order, parameters.fmm.ncrit)
 
     interface = _FMM_POTENTIAL_CACHE.get(key, None)
 
     if interface is None:
-        from bempp_cl.api.fmm.exafmm import ExafmmInterface
+        if backend == "exafmm":
+            from bempp_cl.api.fmm.exafmm import ExafmmInterface as InterfaceClass
+        elif backend == "kifmm":
+            from bempp_cl.api.fmm.kifmm import KifmmInterface as InterfaceClass
+        else:
+            raise ValueError(f"Unknown FMM backend '{backend}'.")
 
         quadrature_order = bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
 
-        interface = ExafmmInterface(
+        interface = InterfaceClass(
             space.grid.map_to_point_cloud(quadrature_order, precision="double"),
             points.T,
             mode,
             wavenumber,
-            bempp_cl.api.GLOBAL_PARAMETERS.fmm.depth,
-            bempp_cl.api.GLOBAL_PARAMETERS.fmm.expansion_order,
-            bempp_cl.api.GLOBAL_PARAMETERS.fmm.ncrit,
+            parameters.fmm.depth,
+            parameters.fmm.expansion_order,
+            parameters.fmm.ncrit,
         )
         _FMM_POTENTIAL_CACHE[key] = interface
     else:
         bempp_cl.api.log("Using cached Fmm Interface.", level="debug")
 
     return interface
+
+
+def get_space_map_to_points(space, quadrature_order, return_transpose=False):
+    """Get a cached map from space coefficients to quadrature points."""
+    global _POINT_MAP_CACHE
+
+    key = (space.id, quadrature_order, return_transpose)
+    result = _POINT_MAP_CACHE.get(key, None)
+
+    if result is None:
+        result = space.map_to_points(quadrature_order, return_transpose=return_transpose)
+        _POINT_MAP_CACHE[key] = result
+
+    return result
 
 
 def create_evaluator(operator_descriptor, fmm_interface, domain, dual_to_range, parameters):
@@ -121,7 +220,7 @@ def create_potential_evaluator(operator_descriptor, fmm_interface, space, parame
 class FmmPotentialAssembler(object):
     """Potential assembler for FMM."""
 
-    def __init__(self, space, operator_descriptor, points, device_interface, parameters):
+    def __init__(self, space, operator_descriptor, points, device_interface, parameters, backend="auto"):
         """Initialise FMM Potential Assembler."""
         mode = get_mode_from_operator_identifier(operator_descriptor.identifier)
 
@@ -134,19 +233,22 @@ class FmmPotentialAssembler(object):
         else:
             raise ValueError(f"Unknown value {mode} for `mode`.")
 
-        fmm_potential_interface = get_fmm_potential_interface(space, points, mode, wavenumber)
+        fmm_potential_interface = get_fmm_potential_interface(
+            space, points, mode, wavenumber, parameters=parameters, backend=backend
+        )
         self._evaluator = create_potential_evaluator(operator_descriptor, fmm_potential_interface, space, parameters)
+        self._dtype = _operator_result_dtype(operator_descriptor)
 
     def evaluate(self, x):
         """Actually evaluate the potential."""
-        return self._evaluator(x)
+        return self._evaluator(x).astype(self._dtype, copy=False)
 
 
 class FmmAssembler(_assembler.AssemblerBase):
     """Assembler for Fmm."""
 
     # pylint: disable=useless-super-delegation
-    def __init__(self, domain, dual_to_range, parameters):
+    def __init__(self, domain, dual_to_range, parameters, backend="auto"):
         """Create an Fmm assembler instance."""
         super().__init__(domain, dual_to_range, parameters)
 
@@ -157,7 +259,13 @@ class FmmAssembler(_assembler.AssemblerBase):
 
         self.dtype = None
         self._evaluator = None
+        self._transpose_evaluator = None
+        self._actual_domain = None
+        self._actual_dual_to_range = None
+        self._operator_descriptor = None
+        self._device_interface = None
         self.shape = (dual_to_range.global_dof_count, domain.global_dof_count)
+        self._backend = backend
 
     def assemble(self, operator_descriptor, device_interface, precision, *args, **kwargs):
         """Actually assemble."""
@@ -167,17 +275,14 @@ class FmmAssembler(_assembler.AssemblerBase):
         )
 
         actual_domain, actual_dual_to_range = return_compatible_representation(self.domain, self.dual_to_range)
+        self._actual_domain = actual_domain
+        self._actual_dual_to_range = actual_dual_to_range
+        self._operator_descriptor = operator_descriptor
+        self._device_interface = device_interface
+        self._transpose_evaluator = None
 
         mode = get_mode_from_operator_identifier(operator_descriptor.identifier)
-
-        if mode == "laplace":
-            wavenumber = None
-        elif mode == "helmholtz":
-            wavenumber = operator_descriptor.options[0] + 1j * operator_descriptor.options[1]
-        elif mode == "modified_helmholtz":
-            wavenumber = operator_descriptor.options[0]
-        else:
-            raise ValueError(f"Unknown value {mode} for `mode`.")
+        wavenumber = _get_wavenumber(mode, operator_descriptor.options)
 
         fmm_interface = get_fmm_interface(
             actual_domain,
@@ -186,6 +291,7 @@ class FmmAssembler(_assembler.AssemblerBase):
             wavenumber,
             self.parameters,
             device_interface,
+            backend=self._backend,
         )
 
         self._evaluator = create_evaluator(
@@ -196,10 +302,7 @@ class FmmAssembler(_assembler.AssemblerBase):
             self.parameters,
         )
 
-        if operator_descriptor.is_complex:
-            self.dtype = "complex128"
-        else:
-            self.dtype = "float64"
+        self.dtype = _operator_result_dtype(operator_descriptor)
 
         return GenericDiscreteBoundaryOperator(self)
 
@@ -210,7 +313,70 @@ class FmmAssembler(_assembler.AssemblerBase):
         if ndim > 2:
             raise ValueError("x must have shape (N, ) or (N, 1), where N is number of elements.")
 
-        result = self._evaluator(x.ravel())
+        result = self._evaluator(x.ravel()).astype(self.dtype, copy=False)
+
+        if ndim == 1:
+            return result
+        else:
+            return result.reshape([-1, 1])
+
+    def _create_transpose_evaluator(self):
+        """Create and cache an evaluator for transposed matvecs."""
+        if self._operator_descriptor.assembly_type not in (
+            "default_scalar",
+            "maxwell_electric_field",
+            "maxwell_magnetic_field",
+        ) and (
+            self._operator_descriptor.assembly_type.split("_")[-1] != "hypersingular"
+        ):
+            raise NotImplementedError(
+                f"FMM transpose matvec is not implemented for assembly type '{self._operator_descriptor.assembly_type}'."
+            )
+
+        transpose_identifier = _transpose_identifier(self._operator_descriptor.identifier)
+        transpose_options = self._operator_descriptor.options
+        transpose_mode = get_mode_from_operator_identifier(transpose_identifier)
+        transpose_wavenumber = _get_wavenumber(transpose_mode, transpose_options)
+        transpose_singular_part = None
+        if self._operator_descriptor.singular_part is not None:
+            transpose_singular_part = _WeakFormView(self._operator_descriptor.singular_part.weak_form().transpose())
+
+        transpose_descriptor = _replace_descriptor(
+            self._operator_descriptor,
+            identifier=transpose_identifier,
+            options=transpose_options,
+            singular_part=transpose_singular_part,
+        )
+
+        transpose_interface = get_fmm_interface(
+            self._actual_dual_to_range,
+            self._actual_domain,
+            transpose_mode,
+            transpose_wavenumber,
+            self.parameters,
+            self._device_interface,
+            backend=self._backend,
+        )
+
+        return create_evaluator(
+            transpose_descriptor,
+            transpose_interface,
+            self._actual_dual_to_range,
+            self._actual_domain,
+            self.parameters,
+        )
+
+    def rmatvec(self, x):
+        """Perform a Hermitian-adjoint matvec."""
+        ndim = len(x.shape)
+
+        if ndim > 2:
+            raise ValueError("x must have shape (N, ) or (N, 1), where N is number of elements.")
+
+        if self._transpose_evaluator is None:
+            self._transpose_evaluator = self._create_transpose_evaluator()
+
+        result = _np.conjugate(self._transpose_evaluator(_np.conjugate(x.ravel()))).astype(self.dtype, copy=False)
 
         if ndim == 1:
             return result
@@ -225,8 +391,12 @@ def make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_t
 
     npoints = get_number_of_quad_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
 
-    source_map = domain.map_to_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
-    target_map = dual_to_range.map_to_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular, return_transpose=True)
+    source_map = get_space_map_to_points(domain, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
+    target_map = get_space_map_to_points(
+        dual_to_range,
+        bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular,
+        return_transpose=True,
+    )
 
     singular_part = operator_descriptor.singular_part.weak_form().to_sparse()
 
@@ -307,8 +477,12 @@ def make_default_scalar(operator_descriptor, fmm_interface, domain, dual_to_rang
 
     npoints = get_number_of_quad_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
 
-    source_map = domain.map_to_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
-    target_map = dual_to_range.map_to_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular, return_transpose=True)
+    source_map = get_space_map_to_points(domain, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
+    target_map = get_space_map_to_points(
+        dual_to_range,
+        bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular,
+        return_transpose=True,
+    )
 
     singular_part = operator_descriptor.singular_part.weak_form().to_sparse()
 
@@ -323,10 +497,13 @@ def make_default_scalar(operator_descriptor, fmm_interface, domain, dual_to_rang
 
     def evaluate_adjoint_double_layer(x):
         """Actually evaluate adjoint double layer."""
-        import numpy as np
-
         x_transformed = source_map @ x
-        fmm_res = np.sum(fmm_interface.evaluate(x_transformed)[:, 1:] * target_normals, axis=1)
+        grad_values = fmm_interface.evaluate(x_transformed)
+        fmm_res = (
+            target_normals[:, 0] * grad_values[:, 1]
+            + target_normals[:, 1] * grad_values[:, 2]
+            + target_normals[:, 2] * grad_values[:, 3]
+        )
         return target_map @ fmm_res + singular_part @ x
 
     def evaluate_double_layer(x):
@@ -355,6 +532,13 @@ def get_normals(space, npoints):
     """Get the normal vectors on the quadrature points."""
     import numpy as np
 
+    global _NORMALS_CACHE
+
+    key = (space.id, npoints)
+    normals = _NORMALS_CACHE.get(key, None)
+    if normals is not None:
+        return normals
+
     grid = space.grid
     number_of_elements = grid.number_of_elements
 
@@ -362,6 +546,7 @@ def get_normals(space, npoints):
     for element in range(number_of_elements):
         for n in range(npoints):
             normals[npoints * element + n, :] = grid.normals[element] * space.normal_multipliers[element]
+    _NORMALS_CACHE[key] = normals
     return normals
 
 
@@ -378,6 +563,13 @@ def compute_surface_curl_transformation(space, quadrature_order):
     from bempp_cl.api.integration.triangle_gauss import rule
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import aslinearoperator
+
+    global _P1_CURL_CACHE
+
+    key = (space.id, quadrature_order)
+    result = _P1_CURL_CACHE.get(key, None)
+    if result is not None:
+        return result
 
     grid_data = space.grid.data("double")
     number_of_elements = space.grid.number_of_elements
@@ -424,7 +616,9 @@ def compute_surface_curl_transformation(space, quadrature_order):
             )
         )
 
-    return curl_transforms, curl_transforms_transpose
+    result = (curl_transforms, curl_transforms_transpose)
+    _P1_CURL_CACHE[key] = result
+    return result
 
 
 @_numba.njit
@@ -504,6 +698,13 @@ def compute_rwg_basis_transform(space, quadrature_order):
     from bempp_cl.api.space.shapesets import _rwg0_shapeset_evaluate
     from bempp_cl.api.space.maxwell_spaces import _numba_rwg0_evaluate
 
+    global _RWG_BASIS_CACHE
+
+    key = (space.id, quadrature_order)
+    result = _RWG_BASIS_CACHE.get(key, None)
+    if result is not None:
+        return result
+
     grid_data = space.grid.data("double")
     number_of_elements = space.grid.number_of_elements
     quad_points, weights = rule(quadrature_order)
@@ -549,7 +750,9 @@ def compute_rwg_basis_transform(space, quadrature_order):
             )
         )
 
-    return basis_transforms, basis_transforms_transpose
+    result = (basis_transforms, basis_transforms_transpose)
+    _RWG_BASIS_CACHE[key] = result
+    return result
 
 
 @_numba.njit
@@ -603,6 +806,13 @@ def compute_rwg_div_transform(space, quadrature_order):
     from scipy.sparse import coo_matrix
     from scipy.sparse.linalg import aslinearoperator
 
+    global _RWG_DIV_CACHE
+
+    key = (space.id, quadrature_order)
+    result = _RWG_DIV_CACHE.get(key, None)
+    if result is not None:
+        return result
+
     grid_data = space.grid.data("double")
     number_of_elements = space.grid.number_of_elements
     quad_points, weights = rule(quadrature_order)
@@ -623,7 +833,7 @@ def compute_rwg_div_transform(space, quadrature_order):
         weights,
     )
 
-    return (
+    result = (
         aslinearoperator(
             coo_matrix(
                 (data, (iind, jind)),
@@ -641,6 +851,8 @@ def compute_rwg_div_transform(space, quadrature_order):
             ).tocsr()
         ),
     )
+    _RWG_DIV_CACHE[key] = result
+    return result
 
 
 @_numba.njit
@@ -695,12 +907,12 @@ def make_default_scalar_potential(operator_descriptor, fmm_interface, space):
     from bempp_cl.api.integration.triangle_gauss import get_number_of_quad_points
 
     npoints = get_number_of_quad_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
-    source_map = space.map_to_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
+    source_map = get_space_map_to_points(space, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
     source_normals = get_normals(space, npoints)
 
     def evaluate_single_layer(x):
         """Evaluate the single-layer operator."""
-        return fmm_interface.evaluate(source_map @ x)[:, 0].reshape([1, -1])
+        return fmm_interface.evaluate(source_map @ x)[:, 0][None, :]
 
     def evaluate_double_layer(x):
         """Evaluate the double-layer operator."""
@@ -710,7 +922,7 @@ def make_default_scalar_potential(operator_descriptor, fmm_interface, space):
         fmm1 = fmm_interface.evaluate(source_normals[:, 1] * x_transformed)[:, 2]
         fmm2 = fmm_interface.evaluate(source_normals[:, 2] * x_transformed)[:, 3]
 
-        return -(fmm0 + fmm1 + fmm2).reshape([1, -1])
+        return -(fmm0 + fmm1 + fmm2)[None, :]
 
     if "single" in operator_descriptor.identifier:
         return evaluate_single_layer
@@ -741,7 +953,7 @@ def make_maxwell_electric_field_boundary(operator_descriptor, fmm_interface, dom
             result += dual_rwg_map[index] @ fmm_interface.evaluate(domain_rwg_map[index] @ x)[:, 0]
 
         result *= -1j * wavenumber
-        result -= 1 / (1j * wavenumber) * (dual_div_map @ fmm_interface.evaluate(domain_div_map @ x))[:, 0]
+        result -= 1 / (1j * wavenumber) * (dual_div_map @ fmm_interface.evaluate(domain_div_map @ x)[:, 0])
         return result + singular_part @ x
 
     return evaluate
@@ -765,26 +977,18 @@ def make_maxwell_magnetic_field_boundary(operator_descriptor, fmm_interface, dom
 
     def evaluate(x):
         """Evaluate the magnetic field operator."""
-        result = _np.zeros(dual_to_range.global_dof_count, dtype=_np.complex128)
-
         vals = [
             fmm_interface.evaluate(domain_rwg_map[0] @ x)[:, 1:],
             fmm_interface.evaluate(domain_rwg_map[1] @ x)[:, 1:],
             fmm_interface.evaluate(domain_rwg_map[2] @ x)[:, 1:],
         ]
 
-        # Now compute the curl
-        curl_val = _np.hstack(
-            [
-                (vals[2][:, 1] - vals[1][:, 2]).reshape(-1, 1),
-                (vals[0][:, 2] - vals[2][:, 0]).reshape(-1, 1),
-                (vals[1][:, 0] - vals[0][:, 1]).reshape(-1, 1),
-            ]
-        )
+        curl_x = vals[2][:, 1] - vals[1][:, 2]
+        curl_y = vals[0][:, 2] - vals[2][:, 0]
+        curl_z = vals[1][:, 0] - vals[0][:, 1]
 
-        # Finally, compute the negative inner product
         result = -(
-            dual_rwg_map[0] @ curl_val[:, 0] + dual_rwg_map[1] @ curl_val[:, 1] + dual_rwg_map[2] @ curl_val[:, 2]
+            dual_rwg_map[0] @ curl_x + dual_rwg_map[1] @ curl_y + dual_rwg_map[2] @ curl_z
         )
 
         return result + singular_part @ x
@@ -842,15 +1046,13 @@ def make_maxwell_magnetic_field_potential(operator_descriptor, fmm_interface, sp
             fmm_interface.evaluate(rwg_map[2] @ x)[:, 1:],
         ]
 
-        # Now compute the curl
-        curl_val = _np.vstack(
+        return _np.array(
             [
-                (vals[2][:, 1] - vals[1][:, 2]),
-                (vals[0][:, 2] - vals[2][:, 0]),
-                (vals[1][:, 0] - vals[0][:, 1]),
+                vals[2][:, 1] - vals[1][:, 2],
+                vals[0][:, 2] - vals[2][:, 0],
+                vals[1][:, 0] - vals[0][:, 1],
             ]
         )
-        return curl_val
 
     return evaluate
 
@@ -859,6 +1061,16 @@ def clear_fmm_cache():
     """Clean the FMM cache."""
     global _FMM_CACHE
     global _FMM_POTENTIAL_CACHE
+    global _POINT_MAP_CACHE
+    global _NORMALS_CACHE
+    global _P1_CURL_CACHE
+    global _RWG_BASIS_CACHE
+    global _RWG_DIV_CACHE
 
     _FMM_CACHE = {}
     _FMM_POTENTIAL_CACHE = {}
+    _POINT_MAP_CACHE = {}
+    _NORMALS_CACHE = {}
+    _P1_CURL_CACHE = {}
+    _RWG_BASIS_CACHE = {}
+    _RWG_DIV_CACHE = {}

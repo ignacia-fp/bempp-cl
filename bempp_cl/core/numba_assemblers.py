@@ -167,16 +167,17 @@ def potential_assembler(device_interface, space, operator_descriptor, points, pa
 
     quad_points, quad_weights = rule(parameters.quadrature.regular)
 
-    # Perform Numba assembly always in double precision
-    # precision = operator_descriptor.precision
+    # Geometry and kernel parameters are evaluated in double precision, while
+    # the potential result follows the precision requested by the descriptor.
+    requested_precision = operator_descriptor.precision
     precision = "double"
 
     dtype = _np.dtype(get_type(precision).real)
 
     if operator_descriptor.is_complex:
-        result_type = _np.dtype(get_type(precision).complex)
+        result_type = _np.dtype(get_type(requested_precision).complex)
     else:
-        result_type = dtype
+        result_type = _np.dtype(get_type(requested_precision).real)
 
     kernel_dimension = operator_descriptor.kernel_dimension
 

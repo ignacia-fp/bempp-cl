@@ -1,6 +1,18 @@
 """Various assemblers to discretize boundary operators."""
 
 
+def _requested_fmm_backend(identifier, parameters):
+    """Return the requested FMM backend for an assembler identifier."""
+    import bempp_cl.api
+
+    parameters = bempp_cl.api.assign_parameters(parameters)
+
+    if identifier == "fmm":
+        return parameters.fmm.backend
+
+    return identifier
+
+
 def _create_assembler(domain, dual_to_range, identifier, parameters, device_interface=None):
     """Create assembler based on string."""
     from bempp_cl.core.singular_assembler import SingularAssembler
@@ -27,10 +39,14 @@ def _create_assembler(domain, dual_to_range, identifier, parameters, device_inte
         return DenseAssembler(domain, dual_to_range, parameters)
     if identifier == "sparse":
         return SparseAssembler(domain, dual_to_range, parameters)
-    if identifier == "fmm":
-        if not check_for_fmm():
-            raise ValueError("No compatible FMM library found. Please install Exafmm from github.com/exafmm/exafmm-t.")
-        return FmmAssembler(domain, dual_to_range, parameters)
+    if identifier in ("fmm", "exafmm", "kifmm"):
+        backend = _requested_fmm_backend(identifier, parameters)
+        if not check_for_fmm(backend):
+            raise ValueError(
+                "No compatible FMM library found. Install ExaFMM or set "
+                "BEMPP_KIFMM_LIBRARY/BEMPP_KIFMM_ROOT for KiFMM."
+            )
+        return FmmAssembler(domain, dual_to_range, parameters, backend=backend)
     else:
         raise ValueError("Unknown assembler type.")
     # if identifier == "dense_evaluator":
@@ -189,12 +205,16 @@ def select_potential_implementation(space, points, operator_descriptor, device_i
         from bempp_cl.core.dense_potential_assembler import DensePotentialAssembler
 
         return DensePotentialAssembler(space, operator_descriptor, points, device_interface, parameters)
-    elif assembler == "fmm":
+    elif assembler in ("fmm", "exafmm", "kifmm"):
         from bempp_cl.api.fmm.fmm_assembler import FmmPotentialAssembler
 
-        if not bempp_cl.api.check_for_fmm():
-            raise ValueError("No compatible FMM library found. Please install Exafmm from github.com/exafmm/exafmm-t.")
+        backend = _requested_fmm_backend(assembler, parameters)
+        if not bempp_cl.api.check_for_fmm(backend):
+            raise ValueError(
+                "No compatible FMM library found. Install ExaFMM or set "
+                "BEMPP_KIFMM_LIBRARY/BEMPP_KIFMM_ROOT for KiFMM."
+            )
 
-        return FmmPotentialAssembler(space, operator_descriptor, points, device_interface, parameters)
+        return FmmPotentialAssembler(space, operator_descriptor, points, device_interface, parameters, backend)
     else:
         raise ValueError(f"Unknown potential assembler: {assembler}")

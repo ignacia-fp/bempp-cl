@@ -17,6 +17,7 @@
 ARG GMSH_VERSION=4.11.1
 ARG TINI_VERSION=0.19.0
 ARG EXAFMM_VERSION=0.1.1
+ARG EXAFMM_MARCH=ivybridge
 ARG FENICSX_BASIX_TAG=main
 ARG FENICSX_FFCX_TAG=main
 ARG FENICSX_DOLFINX_TAG=main
@@ -33,6 +34,7 @@ LABEL description="Bempp-cl development environment"
 ARG GMSH_VERSION
 ARG MAKEFLAGS
 ARG EXAFMM_VERSION
+ARG EXAFMM_MARCH
 
 WORKDIR /tmp
 
@@ -77,7 +79,7 @@ RUN cd /usr/local && \
 ENV PATH=/usr/local/gmsh-${GMSH_VERSION}-Linux64-sdk/bin:$PATH
 
 RUN git clone -b v${EXAFMM_VERSION} https://github.com/exafmm/exafmm-t.git
-RUN cd exafmm-t && sed -i 's/march=native/march=ivybridge/g' ./setup.py && python3 -m pip install .
+RUN cd exafmm-t && sed -i "s/march=native/march=${EXAFMM_MARCH}/g" ./setup.py && python3 -m pip install .
 
 # Clear /tmp
 RUN rm -rf /tmp/*
@@ -93,6 +95,7 @@ LABEL description="Bempp-cl development environment"
 ARG GMSH_VERSION
 ARG MAKEFLAGS
 ARG EXAFMM_VERSION
+ARG EXAFMM_MARCH
 
 WORKDIR /tmp
 
@@ -134,7 +137,7 @@ RUN cd /usr/local && \
 ENV PATH=/usr/local/gmsh-${GMSH_VERSION}-Linux64-sdk/bin:$PATH
 
 RUN git clone -b v${EXAFMM_VERSION} https://github.com/exafmm/exafmm-t.git
-RUN cd exafmm-t && sed -i 's/march=native/march=ivybridge/g' ./setup.py && python3 -m pip install .
+RUN cd exafmm-t && sed -i "s/march=native/march=${EXAFMM_MARCH}/g" ./setup.py && python3 -m pip install .
 
 # Clear /tmp
 RUN rm -rf /tmp/*
@@ -154,6 +157,7 @@ ARG FENICSX_DOLFINX_TAG
 ARG FENICSX_UFL_TAG
 ARG BEMPP_VERSION
 ARG EXAFMM_VERSION
+ARG EXAFMM_MARCH
 
 WORKDIR /tmp
 
@@ -198,7 +202,7 @@ RUN cd dolfinx/python && \
 RUN wget -nc --quiet https://github.com/exafmm/exafmm-t/archive/v${EXAFMM_VERSION}.tar.gz && \
     tar -xf v${EXAFMM_VERSION}.tar.gz && \
     cd exafmm-t-${EXAFMM_VERSION} && \
-    sed -i 's/march=native/march=ivybridge/g' ./setup.py && python3 -m pip install .
+    sed -i "s/march=native/march=${EXAFMM_MARCH}/g" ./setup.py && python3 -m pip install .
 
 # Clear /tmp
 RUN rm -rf /tmp/*
@@ -218,6 +222,7 @@ ARG FENICSX_DOLFINX_TAG
 ARG FENICSX_UFL_TAG
 ARG BEMPP_VERSION
 ARG EXAFMM_VERSION
+ARG EXAFMM_MARCH
 
 WORKDIR /tmp
 
@@ -259,7 +264,7 @@ RUN cd dolfinx/python && \
 RUN wget -nc --quiet https://github.com/exafmm/exafmm-t/archive/v${EXAFMM_VERSION}.tar.gz && \
     tar -xf v${EXAFMM_VERSION}.tar.gz && \
     cd exafmm-t-${EXAFMM_VERSION} && \
-    sed -i 's/march=native/march=ivybridge/g' ./setup.py && python3 -m pip install .
+    sed -i "s/march=native/march=${EXAFMM_MARCH}/g" ./setup.py && python3 -m pip install .
 
 # Clear /tmp
 RUN rm -rf /tmp/*

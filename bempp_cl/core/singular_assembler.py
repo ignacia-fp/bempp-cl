@@ -20,7 +20,7 @@ class SingularAssembler(_assembler.AssemblerBase):
         from bempp_cl.api.assembly.discrete_boundary_operator import (
             SparseDiscreteBoundaryOperator,
         )
-        from bempp_cl.api.utils.helpers import promote_to_double_precision
+        from bempp_cl.api.utils.helpers import get_type, promote_to_double_precision
         from scipy.sparse import coo_matrix, csr_matrix
         from bempp_cl.api.space.space import return_compatible_representation
 
@@ -31,7 +31,11 @@ class SingularAssembler(_assembler.AssemblerBase):
         col_grid_dofs = domain.grid_dof_count
 
         if domain.grid != dual_to_range.grid:
-            return SparseDiscreteBoundaryOperator(csr_matrix((row_dof_count, col_dof_count), dtype="float64"))
+            types = get_type(operator_descriptor.precision)
+            dtype = types.complex if operator_descriptor.is_complex else types.real
+            if self.parameters.assembly.always_promote_to_double:
+                dtype = promote_to_double_precision(_np.empty(0, dtype=dtype)).dtype
+            return SparseDiscreteBoundaryOperator(csr_matrix((row_dof_count, col_dof_count), dtype=dtype))
 
         trial_local2global = domain.local2global.ravel()
         test_local2global = dual_to_range.local2global.ravel()
@@ -47,10 +51,14 @@ class SingularAssembler(_assembler.AssemblerBase):
         )
         global_rows = test_local2global[rows]
         global_cols = trial_local2global[cols]
-        global_values = values * trial_multipliers[cols] * test_multipliers[rows]
+        global_values = (
+            values
+            * trial_multipliers[cols].astype(values.dtype, copy=False)
+            * test_multipliers[rows].astype(values.dtype, copy=False)
+        )
 
         if self.parameters.assembly.always_promote_to_double:
-            values = promote_to_double_precision(values)
+            global_values = promote_to_double_precision(global_values)
 
         mat = coo_matrix(
             (global_values, (global_rows, global_cols)),

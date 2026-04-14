@@ -33,6 +33,7 @@ class _Fmm(object):
 
     def __init__(self):
         """Iniitalize FMM parameters."""
+        self.backend = "auto"
         self.expansion_order = 5
         self.depth = 4
         self.ncrit = 400

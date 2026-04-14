@@ -13,6 +13,8 @@ _DEFAULT_CPU_CONTEXT = None
 _DEFAULT_GPU_DEVICE = None
 _DEFAULT_GPU_CONTEXT = None
 
+_SUPPORTED_VECTOR_WIDTHS = (1, 4, 8, 16)
+
 
 def select_cl_kernel(operator_descriptor, mode):
     """Select OpenCL kernel."""
@@ -160,7 +162,14 @@ def get_vector_width(precision, device_type="cpu"):
     if device_type == "gpu":
         return 1
     if bempp_cl.api.VECTORIZATION_MODE == "auto":
-        return get_native_vector_width(default_device(device_type), precision)
+        vector_width = get_native_vector_width(default_device(device_type), precision)
+        if vector_width not in _SUPPORTED_VECTOR_WIDTHS:
+            bempp_cl.api.log(
+                f"Unsupported OpenCL native vector width {vector_width}; falling back to scalar kernels.",
+                level="warning",
+            )
+            return 1
+        return vector_width
     else:
         return mode_to_length[bempp_cl.api.VECTORIZATION_MODE]
 

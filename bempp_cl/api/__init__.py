@@ -218,17 +218,59 @@ def _gmsh_path():
     return gmp
 
 
-def check_for_fmm():
-    """Return true of compatible FMM found."""
-    exafmm_found = False
+def _check_for_exafmm():
+    """Return true if ExaFMM is importable."""
     try:
         import exafmm
     except ImportError:
-        exafmm_found = False
-    else:
-        exafmm_found = True
+        return False
+    return True
 
-    return exafmm_found
+
+def _check_for_kifmm():
+    """Return true if KiFMM shared library can be loaded."""
+    try:
+        from bempp_cl.api.fmm.kifmm import check_for_kifmm
+    except ImportError:
+        return False
+    return check_for_kifmm()
+
+
+def select_fmm_backend(backend="auto"):
+    """Select an available FMM backend."""
+    if backend in (None, "auto", "fmm"):
+        backend = GLOBAL_PARAMETERS.fmm.backend
+
+    if backend == "auto":
+        if _check_for_exafmm():
+            return "exafmm"
+        if _check_for_kifmm():
+            return "kifmm"
+        raise ValueError(
+            "No compatible FMM library found. Install ExaFMM or set "
+            "BEMPP_KIFMM_LIBRARY/BEMPP_KIFMM_ROOT for KiFMM."
+        )
+
+    if backend == "exafmm":
+        if not _check_for_exafmm():
+            raise ValueError("ExaFMM backend requested but ExaFMM is not available.")
+        return "exafmm"
+
+    if backend == "kifmm":
+        if not _check_for_kifmm():
+            raise ValueError("KiFMM backend requested but KiFMM is not available.")
+        return "kifmm"
+
+    raise ValueError(f"Unknown FMM backend '{backend}'.")
+
+
+def check_for_fmm(backend="auto"):
+    """Return true if a compatible FMM backend is available."""
+    try:
+        select_fmm_backend(backend)
+    except ValueError:
+        return False
+    return True
 
 
 def _get_version():

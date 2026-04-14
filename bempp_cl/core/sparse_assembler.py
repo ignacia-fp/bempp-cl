@@ -16,7 +16,7 @@ class SparseAssembler(_assembler.AssemblerBase):
 
     def assemble(self, operator_descriptor, device_interface, precision, *args, **kwargs):
         """Sparse assembly of operators."""
-        from bempp_cl.api.utils.helpers import promote_to_double_precision
+        from bempp_cl.api.utils.helpers import get_type, promote_to_double_precision
         from bempp_cl.api.space.space import return_compatible_representation
         from .numba_kernels import select_numba_kernels
         from scipy.sparse import coo_matrix
@@ -48,10 +48,16 @@ class SparseAssembler(_assembler.AssemblerBase):
         )
         global_rows = test_local2global[rows]
         global_cols = trial_local2global[cols]
-        global_values = values * trial_multipliers[cols] * test_multipliers[rows]
+        types = get_type(operator_descriptor.precision)
+        output_dtype = _np.dtype(types.complex if operator_descriptor.is_complex else types.real)
+        global_values = (
+            values.astype(output_dtype, copy=False)
+            * trial_multipliers[cols].astype(output_dtype, copy=False)
+            * test_multipliers[rows].astype(output_dtype, copy=False)
+        )
 
         if self.parameters.assembly.always_promote_to_double:
-            values = promote_to_double_precision(values)
+            global_values = promote_to_double_precision(global_values)
 
         mat = coo_matrix(
             (global_values, (global_rows, global_cols)),

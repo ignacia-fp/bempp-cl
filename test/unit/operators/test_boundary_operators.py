@@ -1,5 +1,6 @@
 """Unit tests for the dense assembler."""
 
+import numpy as np
 import pytest
 import bempp_cl.api
 import numpy as np
@@ -30,6 +31,17 @@ def test_sparse_operators(operator, type0, type1):
     op.weak_form()
 
 
+def test_sparse_operator_single_precision_dtype():
+    """Sparse operators should not upcast single precision through multipliers."""
+    grid = bempp_cl.api.shapes.regular_sphere(0)
+    space = function_space(grid, "DP", 0)
+
+    op = sparse.identity(space, space, space, precision="single").weak_form()
+
+    assert np.dtype(op.dtype) == np.dtype("float32")
+    assert op.to_sparse().dtype == np.dtype("float32")
+
+
 @pytest.mark.parametrize("operator", [sparse.identity])
 @pytest.mark.parametrize("type0", div_spaces)
 @pytest.mark.parametrize("type1", curl_spaces)
@@ -57,6 +69,32 @@ def test_laplace_operators(operator, type0, type1):
 
     op = operator(space0, space1, space1, assembler="dense")
     op.weak_form()
+
+
+@pytest.mark.parametrize(
+    ("operator", "args", "expected_dtype"),
+    [
+        (laplace.single_layer, (), np.dtype("float32")),
+        (helmholtz.single_layer, (2.5,), np.dtype("complex64")),
+    ],
+)
+def test_only_singular_part_single_precision_dtype(operator, args, expected_dtype):
+    """Singular-only assembly should expose the requested precision."""
+    grid = bempp_cl.api.shapes.regular_sphere(0)
+    space = function_space(grid, "DP", 0)
+
+    op = operator(
+        space,
+        space,
+        space,
+        *args,
+        assembler="only_singular_part",
+        device_interface="numba",
+        precision="single",
+    ).weak_form()
+
+    assert np.dtype(op.dtype) == expected_dtype
+    assert op.to_sparse().dtype == expected_dtype
 
 
 @pytest.mark.parametrize(

@@ -4,10 +4,9 @@
 #include "kernels.h"
 
 __kernel __attribute__((vec_type_hint(REALTYPEVEC))) void kernel_function(
-	 __global REALTYPE* grid,
+	 __global REALTYPE* globalPoints,
 	 __global int* neighborIndices,
 	 __global int* neighborIndexptr,
-	 __global REALTYPE* localPoints,
 	 __global REALTYPE* coefficients,
 	 __global REALTYPE* result,
 	 __global REALTYPE* kernelParameters,
@@ -20,60 +19,51 @@ __kernel __attribute__((vec_type_hint(REALTYPEVEC))) void kernel_function(
   int indexEnd = neighborIndexptr[1 + gid];
 
   int nIndices = indexEnd - indexStart;
-  int nChunks = (NPOINTS * nIndices) / VEC_LENGTH;
+	  int nChunks = (NPOINTS * nIndices) / VEC_LENGTH;
 
-  REALTYPE globalSourcePoints[3 * MAX_POINTS];
-  REALTYPE localCoefficients[MAX_POINTS];
-  REALTYPE3 targetCorners[3];
-  REALTYPE3 sourceCorners[3];
-  REALTYPE3 globalPoint;
-  REALTYPEVEC sourceVecPoint[3];
-  REALTYPEVEC diffVec[3];
-  REALTYPE diff[3];
-  REALTYPEVEC rdistVec;
-  REALTYPEVEC tmpVec;
-  REALTYPE rdist;
-  REALTYPE tmp;
-  REALTYPE3 targetPoint;
-  REALTYPE2 point;
-  REALTYPEVEC coeffsVec;
-  REALTYPEVEC resultVec[4];
-  REALTYPE resultSingle[4];
-  
-  getCorners(grid, gid, targetCorners);
+	  REALTYPE globalSourcePoints[3 * MAX_POINTS];
+	  REALTYPE localCoefficients[MAX_POINTS];
+	  REALTYPEVEC sourceVecPoint[3];
+	  REALTYPEVEC diffVec[3];
+	  REALTYPE diff[3];
+	  REALTYPEVEC rdistVec;
+	  REALTYPEVEC tmpVec;
+	  REALTYPE rdist;
+	  REALTYPE tmp;
+	  REALTYPE3 targetPoint;
+	  REALTYPEVEC coeffsVec;
+	  REALTYPEVEC resultVec[4];
+	  REALTYPE resultSingle[4];
 
-  // First compute global points
+	  // First gather precomputed global source points for all neighbors.
 
-  int count = 0;
-  for (int i = 0; i < nIndices; ++i){
-      int elem = neighborIndices[i + indexStart];
-      getCorners(grid, elem, sourceCorners);
-      for (int localIndex = 0; localIndex < NPOINTS; ++localIndex)
-      	  {
-		point = (REALTYPE2)(localPoints[2 * localIndex],
-		                    localPoints[2 * localIndex + 1]);
-		globalPoint = getGlobalPoint(sourceCorners, &point);
-		globalSourcePoints[3 * count] = globalPoint.x;
-		globalSourcePoints[3 * count + 1] = globalPoint.y;
-		globalSourcePoints[3 * count + 2] = globalPoint.z;
-		localCoefficients[count] = coefficients[NPOINTS * elem + localIndex];
+	  int count = 0;
+	  for (int i = 0; i < nIndices; ++i){
+	      int elem = neighborIndices[i + indexStart];
+	      int sourceOffset = NPOINTS * elem;
+	      for (int localIndex = 0; localIndex < NPOINTS; ++localIndex){
+		globalSourcePoints[3 * count] = globalPoints[3 * sourceOffset];
+		globalSourcePoints[3 * count + 1] = globalPoints[3 * sourceOffset + 1];
+		globalSourcePoints[3 * count + 2] = globalPoints[3 * sourceOffset + 2];
+		localCoefficients[count] = coefficients[sourceOffset];
+		sourceOffset += 1;
 		count += 1;
-	}
-   }
+	      }
+	   }
 
 
-  for (int targetIndex = 0; targetIndex < NPOINTS; targetIndex++)
-    {
+	  for (int targetIndex = 0; targetIndex < NPOINTS; targetIndex++)
+	    {
 
       for (int i = 0; i < 4; i++){
-	resultVec[i] = M_ZERO;
-	resultSingle[i] = M_ZERO;
-      }
+		resultVec[i] = M_ZERO;
+		resultSingle[i] = M_ZERO;
+	      }
 
-      point = (REALTYPE2)(localPoints[2 * targetIndex],
-      		    localPoints[2 * targetIndex + 1]);
-
-      targetPoint = getGlobalPoint(targetCorners, &point);
+	      int targetOffset = NPOINTS * gid + targetIndex;
+	      targetPoint.x = globalPoints[3 * targetOffset];
+	      targetPoint.y = globalPoints[3 * targetOffset + 1];
+	      targetPoint.z = globalPoints[3 * targetOffset + 2];
 
       for (int chunkIndex = 0; chunkIndex < nChunks; chunkIndex++){
 	// Fill chunk
@@ -139,5 +129,4 @@ __kernel __attribute__((vec_type_hint(REALTYPEVEC))) void kernel_function(
 
 }      
       
-
 

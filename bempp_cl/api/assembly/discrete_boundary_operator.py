@@ -165,6 +165,18 @@ class GenericDiscreteBoundaryOperator(_DiscreteOperatorBase):
         else:
             return self._evaluator.matvec(x)
 
+    def _rmatvec(self, x):
+        """Multiply by the Hermitian adjoint when the evaluator supports it."""
+        if not hasattr(self._evaluator, "rmatvec"):
+            return super()._rmatvec(x)
+
+        if self._is_complex:
+            return self._evaluator.rmatvec(x)
+        if _np.iscomplexobj(x):
+            return self._evaluator.rmatvec(_np.real(x)) + 1j * self._evaluator.rmatvec(_np.imag(x))
+        else:
+            return self._evaluator.rmatvec(x)
+
     def to_dense(self):
         """Return dense matrix."""
         return self @ _np.eye(self.shape[1])

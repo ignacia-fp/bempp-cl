@@ -212,13 +212,15 @@ def get_local_interaction_evaluator_numba(
     """Return an evaluator for the local interactions."""
     import bempp_cl.api
 
+    global_points = precompute_local_interaction_global_points(grid_data, local_points)
+
     def evaluator(coeffs):
         """Actually evaluate the near field correction."""
         with bempp_cl.api.Timer(message="Singular Corrections Evaluator."):
             return numba_evaluate_local_interactions(
                 grid_data,
+                global_points,
                 coeffs,
-                local_points,
                 kernel_function,
                 kernel_parameters,
                 dtype,
@@ -228,11 +230,24 @@ def get_local_interaction_evaluator_numba(
     return evaluator
 
 
+@_numba.njit
+def precompute_local_interaction_global_points(grid_data, local_points):
+    """Precompute global quadrature points for local correction evaluation."""
+    nelements = grid_data.elements.shape[1]
+    npoints = local_points.shape[1]
+    global_points = _np.empty((nelements, 3, npoints), dtype=local_points.dtype)
+
+    for element_index in range(nelements):
+        global_points[element_index, :, :] = grid_data.local2global(element_index, local_points)
+
+    return global_points
+
+
 @_numba.jit(nopython=True, parallel=True, error_model="numpy", fastmath=True, boundscheck=False)
 def numba_evaluate_local_interactions(
     grid_data,
+    global_points,
     coeffs,
-    local_points,
     kernel_function,
     kernel_parameters,
     dtype,
@@ -240,15 +255,11 @@ def numba_evaluate_local_interactions(
 ):
     """Get the local interaction matrix on the grid."""
     nelements = grid_data.elements.shape[1]
-    npoints = local_points.shape[1]
+    npoints = global_points.shape[2]
     neighbor_indices = grid_data.element_neighbor_indices
     neighbor_indexptr = grid_data.element_neighbor_indexptr
 
     result = _np.zeros(4 * npoints * nelements, dtype=result_type)
-    global_points = _np.zeros((nelements, 3, npoints), dtype=dtype)
-
-    for element_index in range(nelements):
-        global_points[element_index, :, :] = grid_data.local2global(element_index, local_points)
 
     for target_element in _numba.prange(nelements):
         nneighbors = neighbor_indexptr[1 + target_element] - neighbor_indexptr[target_element]
@@ -482,28 +493,18 @@ def get_local_interaction_evaluator_opencl(grid, local_points, kernel_function, 
     mf = _cl.mem_flags
     ctx = default_context()
     device = default_device()
-    # vector_width = get_vector_width("double")
+    queue = _cl.CommandQueue(ctx, device=device)
     npoints = local_points.shape[1]
     ncoeffs = npoints * grid.number_of_elements
 
     max_nneighbors = _np.max(_np.diff(grid.element_neighbors.indexptr))
+    global_points = grid_to_points(grid.data("double"), local_points).astype(dtype, copy=False)
+    coefficient_data = _np.empty(ncoeffs, dtype=result_type)
 
-    grid_buffer = _cl.Buffer(
+    global_points_buffer = _cl.Buffer(
         ctx,
         mf.READ_ONLY | mf.COPY_HOST_PTR,
-        hostbuf=grid.as_array.astype(dtype),
-    )
-
-    # elements_buffer = _cl.Buffer(
-    #     ctx,
-    #     mf.READ_ONLY | mf.COPY_HOST_PTR,
-    #     hostbuf=grid.elements.ravel(order="F"),
-    # )
-
-    points_buffer = _cl.Buffer(
-        ctx,
-        mf.READ_ONLY | mf.COPY_HOST_PTR,
-        hostbuf=local_points.ravel(order="F"),
+        hostbuf=global_points.ravel(order="C"),
     )
 
     neighbor_indices_buffer = _cl.Buffer(
@@ -538,29 +539,21 @@ def get_local_interaction_evaluator_opencl(grid, local_points, kernel_function, 
         """Actually evaluate the near-field correction."""
         result = _np.empty(4 * ncoeffs, dtype=result_type)
         with bempp_cl.api.Timer(message="Singular Corrections Evaluator"):
-            with _cl.CommandQueue(ctx, device=device) as queue:
-                _cl.enqueue_copy(queue, coefficients_buffer, coeffs.astype(result_type))
-                _cl.enqueue_fill_buffer(
-                    queue,
-                    result_buffer,
-                    _np.uint8(0),
-                    0,
-                    result_type.itemsize * ncoeffs,
-                )
-                kernel(
-                    queue,
-                    (grid.number_of_elements,),
-                    (1,),
-                    grid_buffer,
-                    neighbor_indices_buffer,
-                    neighbor_indexptr_buffer,
-                    points_buffer,
-                    coefficients_buffer,
-                    result_buffer,
-                    kernel_parameters_buffer,
-                    _np.uint32(grid.number_of_elements),
-                )
-                _cl.enqueue_copy(queue, result, result_buffer)
+            _np.copyto(coefficient_data, coeffs, casting="unsafe")
+            _cl.enqueue_copy(queue, coefficients_buffer, coefficient_data)
+            kernel(
+                queue,
+                (grid.number_of_elements,),
+                (1,),
+                global_points_buffer,
+                neighbor_indices_buffer,
+                neighbor_indexptr_buffer,
+                coefficients_buffer,
+                result_buffer,
+                kernel_parameters_buffer,
+                _np.uint32(grid.number_of_elements),
+            )
+            _cl.enqueue_copy(queue, result, result_buffer)
 
         return result
 
