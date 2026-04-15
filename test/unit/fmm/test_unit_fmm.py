@@ -47,6 +47,36 @@ def test_check_for_fmm_backend_unknown():
         bempp_cl.api.select_fmm_backend("unknown")
 
 
+def test_kifmm_interface_accepts_single_precision_requests(monkeypatch):
+    """KiFMM should accept single-precision requests while evaluating in f64 internally."""
+    import ctypes as ct
+    from types import SimpleNamespace
+    from bempp_cl.api.fmm import kifmm as kifmm_module
+
+    fake_pointer = ct.pointer(kifmm_module._FmmEvaluator())
+
+    monkeypatch.setattr(kifmm_module, "_load_kifmm_library", lambda: SimpleNamespace(
+        laplace_fft_f64_alloc=lambda *args: fake_pointer,
+        free_fmm_evaluator=lambda *_args: None,
+    ))
+    monkeypatch.setattr(
+        kifmm_module.KifmmInterface,
+        "_build_inverse_target_permutation",
+        lambda self: np.arange(self.number_of_target_points),
+    )
+
+    interface = kifmm_module.KifmmInterface(
+        np.array([[0.0, 0.0, 0.0]], dtype=np.float32),
+        np.array([[1.0, 0.0, 0.0]], dtype=np.float32),
+        "laplace",
+        precision="single",
+    )
+
+    assert interface._precision == "single"
+    assert interface._source_coordinates.dtype == np.float64
+    assert interface._target_coordinates.dtype == np.float64
+
+
 def test_create_assembler_uses_parameter_backend(monkeypatch):
     """The generic FMM assembler should respect parameters.fmm.backend."""
     from bempp_cl.api.assembly import assembler as assembler_module

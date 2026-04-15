@@ -210,8 +210,13 @@ class KifmmInterface(object):
         """Instantiate a KiFMM session."""
         import bempp_cl.api
 
-        if precision != "double":
-            raise ValueError("KiFMM interface currently supports only double precision.")
+        if precision not in ("single", "double"):
+            raise ValueError("KiFMM interface expects precision to be 'single' or 'double'.")
+        if precision == "single":
+            bempp_cl.api.log(
+                "KiFMM evaluates internally in double precision and casts results back to single precision.",
+                level="debug",
+            )
 
         self._lib = _load_kifmm_library()
         self._singular_correction = singular_correction

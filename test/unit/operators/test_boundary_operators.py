@@ -12,6 +12,9 @@ from bempp_cl.api.operators.boundary import (
     maxwell,
     sparse,
 )
+from bempp_cl.api.assembly.boundary_operator import BoundaryOperatorWithAssembler
+from bempp_cl.api.assembly.discrete_boundary_operator import DenseDiscreteBoundaryOperator
+from bempp_cl.api.utils.parameters import DefaultParameters
 
 scalar_spaces = [("DP", 0), ("DP", 1), ("DP", 2), ("DP", 3), ("DP", 4), ("P", 1), ("P", 2), ("P", 3), ("P", 4)]
 div_spaces = [("RWG", 0)]
@@ -40,6 +43,30 @@ def test_sparse_operator_single_precision_dtype():
 
     assert np.dtype(op.dtype) == np.dtype("float32")
     assert op.to_sparse().dtype == np.dtype("float32")
+
+
+def test_boundary_operator_transpose_reuses_cached_weak_form():
+    """Boundary-operator transpose views should reuse the forward weak form."""
+
+    class DummyAssembler(object):
+        def __init__(self):
+            self.parameters = DefaultParameters()
+            self.calls = 0
+
+        def assemble(self, descriptor):
+            self.calls += 1
+            return DenseDiscreteBoundaryOperator(np.array([[1.0, 2.0], [3.0, 4.0]]))
+
+    assembler = DummyAssembler()
+    space = object()
+    operator = BoundaryOperatorWithAssembler(space, space, space, assembler, object())
+
+    weak_form = operator.weak_form()
+    transpose = operator._transpose(space).weak_form()
+
+    assert assembler.calls == 1
+    np.testing.assert_allclose(weak_form.to_dense(), np.array([[1.0, 2.0], [3.0, 4.0]]))
+    np.testing.assert_allclose(transpose.to_dense(), np.array([[1.0, 3.0], [2.0, 4.0]]))
 
 
 @pytest.mark.parametrize("operator", [sparse.identity])

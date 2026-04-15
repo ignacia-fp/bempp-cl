@@ -97,6 +97,19 @@ class BoundaryOperator(object):
         return self.__add__(-other)
 
 
+class _TransposedBoundaryOperator(BoundaryOperator):
+    """Boundary operator wrapper exposing the transposed weak form."""
+
+    def __init__(self, operator, range_, dual_to_range):
+        """Create a transposed view onto an existing boundary operator."""
+        super().__init__(operator.dual_to_range, range_, dual_to_range, operator.parameters)
+        self._operator = operator
+
+    def _assemble(self):
+        """Assemble the transposed weak form from the cached forward operator."""
+        return self._operator.weak_form().transpose()
+
+
 class BoundaryOperatorWithAssembler(BoundaryOperator):
     """Implements a boundary operator together with an assembler."""
 
@@ -126,9 +139,7 @@ class BoundaryOperatorWithAssembler(BoundaryOperator):
         return self.assembler.assemble(self.descriptor)
 
     def _transpose(self, _range):
-        return BoundaryOperatorWithAssembler(
-            self._dual_to_range, self._domain, _range, self._assembler, self._operator_descriptor, True
-        )
+        return _TransposedBoundaryOperator(self, self._domain, _range)
 
 
 class _SumBoundaryOperator(BoundaryOperator):
