@@ -18,10 +18,30 @@ grids = pytest.mark.parametrize(
 )
 
 
+def _vertex_neighbors(grid, vertex_index):
+    return grid.vertex_neighbors.indices[
+        grid.vertex_neighbors.indexptr[vertex_index] : grid.vertex_neighbors.indexptr[vertex_index + 1]
+    ]
+
+
+def _local_h1_entities(grid, elem_index, degree):
+    entities = []
+
+    for local_index, vertex_index in enumerate(grid.elements[:, elem_index]):
+        entities.append((local_index, _vertex_neighbors(grid, vertex_index), grid.vertex_on_boundary[vertex_index]))
+
+    if degree == 2:
+        for local_edge_index, edge_index in enumerate(grid.element_edges[:, elem_index]):
+            entities.append((3 + local_edge_index, list(grid.edge_neighbors[edge_index]), grid.edge_on_boundary[edge_index]))
+
+    return entities
+
+
 @grids
-def test_p1_color_map(grid):
-    """Test if the color map for p1 spaces is correct."""
-    space = bempp_cl.api.function_space(grid, "P", 1)
+@pytest.mark.parametrize("degree", [1, 2])
+def test_p_color_map(grid, degree):
+    """Test if the color map for H1 scalar spaces is correct."""
+    space = bempp_cl.api.function_space(grid, "P", degree)
 
     colors_unique = True
 
@@ -49,32 +69,20 @@ def test_rwg_color_map(grid):
 
 
 @grids
-def test_p1_open_segment(grid):
-    """Check a P1 open segment."""
-    space = bempp_cl.api.function_space(grid, "P", 1, segments=[1])
+@pytest.mark.parametrize("degree", [1, 2])
+def test_p_open_segment(grid, degree):
+    """Check an open segment for H1 scalar spaces."""
+    space = bempp_cl.api.function_space(grid, "P", degree, segments=[1])
 
     dofs_empty = True
     boundary_dofs_empty = True
 
     for elem_index in range(grid.number_of_elements):
         if space.support[elem_index]:
-            if _np.any(
-                space.support[
-                    grid.element_neighbors.indices[
-                        grid.element_neighbors.indexptr[elem_index] : grid.element_neighbors.indexptr[elem_index + 1]
-                    ]
-                ]
-                is False
-            ):
-                # Element is on the boundary
-                for index, vertex_index in enumerate(grid.elements[:, elem_index]):
-                    neighbors = grid.vertex_neighbors.indices[
-                        grid.vertex_neighbors.indexptr[vertex_index] : grid.vertex_neighbors.indexptr[vertex_index + 1]
-                    ]
-                    if _np.any(space.support[neighbors] is False):
-                        # Vertex is on the boundary
-                        if space.local_multipliers[elem_index, index] != 0:
-                            boundary_dofs_empty = False
+            for local_index, neighbors, is_boundary_entity in _local_h1_entities(grid, elem_index, degree):
+                if is_boundary_entity or _np.any(space.support[neighbors] == False):
+                    if space.local_multipliers[elem_index, local_index] != 0:
+                        boundary_dofs_empty = False
         else:
             if _np.any(space.local_multipliers[elem_index] != 0):
                 dofs_empty = False
@@ -84,12 +92,13 @@ def test_p1_open_segment(grid):
 
 
 @grids
-def test_p1_extended_segment(grid):
-    """Check a P1 extended segment."""
+@pytest.mark.parametrize("degree", [1, 2])
+def test_p_extended_segment(grid, degree):
+    """Check an extended segment for H1 scalar spaces."""
     space = bempp_cl.api.function_space(
         grid,
         "P",
-        1,
+        degree,
         segments=[1],
         include_boundary_dofs=True,
         truncate_at_segment_edge=False,
@@ -98,15 +107,19 @@ def test_p1_extended_segment(grid):
     eligible_index_pairs = set()
 
     for vertex_index in range(grid.number_of_vertices):
-        neighbors = grid.vertex_neighbors.indices[
-            grid.vertex_neighbors.indexptr[vertex_index] : grid.vertex_neighbors.indexptr[vertex_index + 1]
-        ]
+        neighbors = _vertex_neighbors(grid, vertex_index)
         if 1 in grid.domain_indices[neighbors]:
             # Vertex adjacent an element with domain index 1
             for index_pair in zip(*_np.where(grid.elements == vertex_index)):
                 eligible_index_pairs.add(index_pair)
 
-    for local_index in range(3):
+    if degree == 2:
+        for edge_index in range(grid.number_of_edges):
+            if 1 in grid.domain_indices[list(grid.edge_neighbors[edge_index])]:
+                for local_edge_index, elem_index in zip(*_np.where(grid.element_edges == edge_index)):
+                    eligible_index_pairs.add((3 + local_edge_index, elem_index))
+
+    for local_index in range(space.local2global.shape[1]):
         for elem_index in range(grid.number_of_elements):
             if (local_index, elem_index) in eligible_index_pairs:
                 assert space.local_multipliers[elem_index, local_index] == 1
@@ -115,32 +128,24 @@ def test_p1_extended_segment(grid):
 
 
 @grids
-def test_p1_closed_segment(grid):
-    """Check a P1 closed segment."""
-    space = bempp_cl.api.function_space(grid, "P", 1, segments=[1], include_boundary_dofs=True)
+@pytest.mark.parametrize("degree", [1, 2])
+def test_p_closed_segment(grid, degree):
+    """Check a closed segment for H1 scalar spaces."""
+    space = bempp_cl.api.function_space(grid, "P", degree, segments=[1], include_boundary_dofs=True)
 
     dofs_empty = True
-    boundary_dofs_included = True
+    support_dofs_included = True
 
     for elem_index in range(grid.number_of_elements):
         if space.support[elem_index]:
-            if _np.any(
-                space.support[
-                    grid.element_neighbors.indices[
-                        grid.element_neighbors.indexptr[elem_index] : grid.element_neighbors.indexptr[elem_index + 1]
-                    ]
-                ]
-                is False
-            ):
-                # Element is on the boundary
-                if _np.any(space.local_multipliers[elem_index] == 0):
-                    boundary_dofs_included = False
+            if _np.any(space.local_multipliers[elem_index] == 0):
+                support_dofs_included = False
         else:
             if _np.any(space.local_multipliers[elem_index] != 0):
                 dofs_empty = False
 
     assert dofs_empty
-    assert boundary_dofs_included
+    assert support_dofs_included
 
 
 @grids

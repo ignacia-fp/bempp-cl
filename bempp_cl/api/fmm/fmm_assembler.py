@@ -233,14 +233,14 @@ def make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_t
     source_normals = get_normals(domain, npoints)
     target_normals = get_normals(dual_to_range, npoints)
 
-    source_curls, source_curls_trans = compute_p1_curl_transformation(
+    source_curls, source_curls_trans = compute_surface_curl_transformation(
         domain, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
     )
 
     if dual_to_range == domain:
         target_curls, target_curls_trans = source_curls, source_curls_trans
     else:
-        target_curls, target_curls_trans = compute_p1_curl_transformation(
+        target_curls, target_curls_trans = compute_surface_curl_transformation(
             dual_to_range, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
         )
 
@@ -365,15 +365,15 @@ def get_normals(space, npoints):
     return normals
 
 
-def compute_p1_curl_transformation(space, quadrature_order):
+def compute_surface_curl_transformation(space, quadrature_order):
     """
-    Compute the transformation of P1 space coefficients to surface curl values.
+    Compute the transformation of scalar space coefficients to surface curl values.
 
     Returns two lists, curl_transforms and curl_transforms_transpose. The jth matrix
-    in curl_transforms is the map from P1 function space coefficients (or extended space
-    built upon P1 type spaces) to the jth component of the surface curl evaluated at the
-    quadrature points, multiplied with the quadrature weights and integration element. The
-    list curl_transforms_transpose contains the transpose of these matrices.
+    in curl_transforms is the map from scalar function space coefficients to the jth
+    component of the surface curl evaluated at the quadrature points, multiplied with the
+    quadrature weights and integration element. The list curl_transforms_transpose contains
+    the transpose of these matrices.
     """
     from bempp_cl.api.integration.triangle_gauss import rule
     from scipy.sparse import coo_matrix
@@ -383,14 +383,20 @@ def compute_p1_curl_transformation(space, quadrature_order):
     number_of_elements = space.grid.number_of_elements
     quad_points, weights = rule(quadrature_order)
     npoints = len(weights)
-    dof_count = space.localised_space.grid_dof_count
+    localised_space = space.localised_space
+    dof_count = localised_space.grid_dof_count
 
-    data, iind, jind = compute_p1_curl_transformation_impl(
+    data, iind, jind = compute_surface_curl_transformation_impl(
         grid_data,
+        localised_space.local2global,
+        localised_space.local_multipliers,
+        localised_space.normal_multipliers,
         space.support_elements,
-        space.normal_multipliers,
+        space.numba_surface_gradient,
+        space.shapeset.gradient,
         quad_points,
         weights,
+        space.number_of_shape_functions,
     )
 
     curl_transforms = []
@@ -422,33 +428,72 @@ def compute_p1_curl_transformation(space, quadrature_order):
 
 
 @_numba.njit
-def compute_p1_curl_transformation_impl(grid_data, support_elements, normal_multipliers, quad_points, weights):
+def compute_surface_curl_transformation_impl(
+    grid_data,
+    local2global,
+    local_multipliers,
+    normal_multipliers,
+    support_elements,
+    numba_surface_gradient,
+    shape_gradient,
+    quad_points,
+    weights,
+    number_of_shape_functions,
+):
     """Implement the curl transformation."""
     number_of_quad_points = quad_points.shape[1]
     number_of_support_elements = len(support_elements)
 
-    nlocal = 3 * number_of_quad_points
+    nlocal = number_of_shape_functions * number_of_quad_points
 
     data = _np.empty((3, nlocal * number_of_support_elements), dtype=_np.float64)
     jind = _np.empty(nlocal * number_of_support_elements, dtype=_np.int64)
     iind = _np.empty(nlocal * number_of_support_elements, dtype=_np.int64)
 
-    reference_values = _np.array([[-1, 1, 0], [-1, 0, 1]], dtype=_np.float64)
+    count = 0
 
-    for element_index, element in enumerate(support_elements):
-        surface_gradient = grid_data.jac_inv_trans[element] @ reference_values
-        for function_index in range(3):
-            surface_curl = normal_multipliers[element] * _np.cross(
-                grid_data.normals[element], surface_gradient[:, function_index]
-            )
+    for element in support_elements:
+        surface_gradients = numba_surface_gradient(
+            element,
+            shape_gradient,
+            quad_points,
+            grid_data,
+            local_multipliers,
+            normal_multipliers,
+        )
+        normal = grid_data.normals[element] * normal_multipliers[element]
 
+        for function_index in range(number_of_shape_functions):
             for point_index in range(number_of_quad_points):
-                index = nlocal * element_index + function_index * number_of_quad_points + point_index
-                data[:, index] = surface_curl * (weights[point_index] * grid_data.integration_elements[element])
-                iind[index] = number_of_quad_points * element_index + point_index
-                jind[index] = 3 * element_index + function_index
+                grad0 = surface_gradients[0, 0, function_index, point_index]
+                grad1 = surface_gradients[0, 1, function_index, point_index]
+                grad2 = surface_gradients[0, 2, function_index, point_index]
+
+                data[0, count] = (
+                    (normal[1] * grad2 - normal[2] * grad1)
+                    * weights[point_index]
+                    * grid_data.integration_elements[element]
+                )
+                data[1, count] = (
+                    (normal[2] * grad0 - normal[0] * grad2)
+                    * weights[point_index]
+                    * grid_data.integration_elements[element]
+                )
+                data[2, count] = (
+                    (normal[0] * grad1 - normal[1] * grad0)
+                    * weights[point_index]
+                    * grid_data.integration_elements[element]
+                )
+                iind[count] = number_of_quad_points * element + point_index
+                jind[count] = local2global[element, function_index]
+                count += 1
 
     return (data, iind, jind)
+
+
+def compute_p1_curl_transformation(space, quadrature_order):
+    """Backward-compatible wrapper for the generic scalar curl transformation."""
+    return compute_surface_curl_transformation(space, quadrature_order)
 
 
 def compute_rwg_basis_transform(space, quadrature_order):

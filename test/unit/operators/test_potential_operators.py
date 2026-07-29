@@ -6,7 +6,7 @@ import numpy as np
 from bempp_cl.api import function_space
 from bempp_cl.api.operators.potential import laplace, helmholtz, maxwell
 
-scalar_spaces = [("DP", 0), ("DP", 1), ("P", 1)]
+scalar_spaces = [("DP", 0), ("DP", 1), ("DP", 2), ("P", 1), ("P", 2)]
 div_spaces = [("RWG", 0)]
 curl_spaces = [("SNC", 0)]
 

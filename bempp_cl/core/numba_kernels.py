@@ -1074,6 +1074,26 @@ def default_scalar_regular_kernel(
                     )
 
 
+@_numba.njit
+def _scalar_surface_curls_from_gradients(surface_gradients, normal):
+    """Compute pointwise scalar surface curls from surface gradients."""
+    nshape = surface_gradients.shape[2]
+    npoints = surface_gradients.shape[3]
+    result = _np.empty((3, nshape, npoints), dtype=surface_gradients.dtype)
+
+    for shape_index in range(nshape):
+        for point_index in range(npoints):
+            grad0 = surface_gradients[0, 0, shape_index, point_index]
+            grad1 = surface_gradients[0, 1, shape_index, point_index]
+            grad2 = surface_gradients[0, 2, shape_index, point_index]
+
+            result[0, shape_index, point_index] = normal[1] * grad2 - normal[2] * grad1
+            result[1, shape_index, point_index] = normal[2] * grad0 - normal[0] * grad2
+            result[2, shape_index, point_index] = normal[0] * grad1 - normal[1] * grad0
+
+    return result
+
+
 @_numba.jit(nopython=True, parallel=True, error_model="numpy", fastmath=True, boundscheck=False)
 def laplace_hypersingular_regular(
     test_grid_data,
@@ -1095,18 +1115,19 @@ def laplace_hypersingular_regular(
     grids_identical,
     test_shapeset,
     trial_shapeset,
+    test_shapeset_gradient,
+    trial_shapeset_gradient,
+    test_basis_gradient,
+    trial_basis_gradient,
     result,
 ):
     """Evaluate Laplace hypersingular kernel."""
-    # Compute global points
     dtype = test_grid_data.vertices.dtype
     result_type = result.dtype
     n_quad_points = len(quad_weights)
     n_test_elements = len(test_elements)
     n_trial_elements = len(trial_elements)
 
-    # local_test_fun_values = test_shapeset(quad_points)
-    # local_trial_fun_values = trial_shapeset(quad_points)
     trial_normals = get_normals(trial_grid_data, n_quad_points, trial_elements, trial_normal_multipliers)
     trial_global_points = get_global_points(trial_grid_data, trial_elements, quad_points)
 
@@ -1118,37 +1139,36 @@ def laplace_hypersingular_regular(
                 * trial_grid_data.integration_elements[trial_elements[trial_element_index]]
             )
 
-    reference_gradient = _np.array([[-1, 1, 0], [-1, 0, 1]], dtype=dtype)
-
-    test_surface_curls_trans = _np.empty((n_test_elements, 3, 3), dtype=dtype)
-    trial_surface_curls = _np.empty((n_trial_elements, 3, 3), dtype=dtype)
-
-    for test_index in range(n_test_elements):
-        test_element = test_elements[test_index]
-        test_surface_gradients = test_grid_data.jac_inv_trans[test_element] @ reference_gradient
-        for i in range(3):
-            test_surface_curls_trans[test_index, i, :] = (
-                _np.cross(test_grid_data.normals[test_element], test_surface_gradients[:, i])
-                * test_normal_multipliers[test_element]
-            )
-
+    trial_surface_curls = _np.empty((n_trial_elements, 3, nshape_trial, n_quad_points), dtype=dtype)
     for trial_index in range(n_trial_elements):
         trial_element = trial_elements[trial_index]
-        trial_surface_gradients = trial_grid_data.jac_inv_trans[trial_element] @ reference_gradient
-        for i in range(3):
-            trial_surface_curls[trial_index, :, i] = (
-                _np.cross(
-                    trial_grid_data.normals[trial_element],
-                    trial_surface_gradients[:, i],
-                )
-                * trial_normal_multipliers[trial_element]
-            )
+        trial_normal = trial_grid_data.normals[trial_element] * trial_normal_multipliers[trial_element]
+        trial_surface_gradients = trial_basis_gradient(
+            trial_element,
+            trial_shapeset_gradient,
+            quad_points,
+            trial_grid_data,
+            trial_multipliers,
+            trial_normal_multipliers,
+        )
+        trial_surface_curls[trial_index] = _scalar_surface_curls_from_gradients(
+            trial_surface_gradients, trial_normal
+        )
 
     for i in _numba.prange(n_test_elements):
         test_element = test_elements[i]
         local_result = _np.zeros((n_trial_elements, nshape_test, nshape_trial), dtype=result_type)
         test_global_points = test_grid_data.local2global(test_element, quad_points)
         test_normal = test_grid_data.normals[test_element] * test_normal_multipliers[test_element]
+        test_surface_gradients = test_basis_gradient(
+            test_element,
+            test_shapeset_gradient,
+            quad_points,
+            test_grid_data,
+            test_multipliers,
+            test_normal_multipliers,
+        )
+        test_surface_curls = _scalar_surface_curls_from_gradients(test_surface_gradients, test_normal)
         local_factors = _np.empty(n_trial_elements * n_quad_points, dtype=test_global_points.dtype)
         tmp = _np.empty(n_trial_elements * n_quad_points, dtype=test_global_points.dtype)
         is_adjacent = _np.zeros(n_trial_elements, dtype=_np.bool_)
@@ -1175,14 +1195,17 @@ def laplace_hypersingular_regular(
             for trial_element_index in range(n_trial_elements):
                 if is_adjacent[trial_element_index]:
                     continue
-                trial_element = trial_elements[trial_element_index]
-                curl_product = test_surface_curls_trans[i] @ trial_surface_curls[trial_element_index]
                 for test_fun_index in range(nshape_test):
                     for trial_fun_index in range(nshape_trial):
                         for quad_point_index in range(n_quad_points):
+                            curl_product = 0.0
+                            for dim in range(3):
+                                curl_product += (
+                                    test_surface_curls[dim, test_fun_index, test_point_index]
+                                    * trial_surface_curls[trial_element_index, dim, trial_fun_index, quad_point_index]
+                                )
                             local_result[trial_element_index, test_fun_index, trial_fun_index] += (
-                                tmp[trial_element_index * n_quad_points + quad_point_index]
-                                * curl_product[test_fun_index, trial_fun_index]
+                                tmp[trial_element_index * n_quad_points + quad_point_index] * curl_product
                             )
 
         for trial_element_index in range(n_trial_elements):
@@ -1220,10 +1243,13 @@ def helmholtz_hypersingular_regular(
     grids_identical,
     test_shapeset,
     trial_shapeset,
+    test_shapeset_gradient,
+    trial_shapeset_gradient,
+    test_basis_gradient,
+    trial_basis_gradient,
     result,
 ):
     """Evaluate Helmholtz hypersingular kernel."""
-    # Compute global points
     wavenumber = kernel_parameters[0] + 1j * kernel_parameters[1]
     dtype = test_grid_data.vertices.dtype
     result_type = result.dtype
@@ -1244,37 +1270,38 @@ def helmholtz_hypersingular_regular(
                 * trial_grid_data.integration_elements[trial_elements[trial_element_index]]
             )
 
-    reference_gradient = _np.array([[-1, 1, 0], [-1, 0, 1]], dtype=dtype)
-
-    test_surface_curls_trans = _np.empty((n_test_elements, 3, 3), dtype=dtype)
-    trial_surface_curls = _np.empty((n_trial_elements, 3, 3), dtype=dtype)
-
-    for test_index in range(n_test_elements):
-        test_element = test_elements[test_index]
-        test_surface_gradients = test_grid_data.jac_inv_trans[test_element] @ reference_gradient
-        for i in range(3):
-            test_surface_curls_trans[test_index, i, :] = (
-                _np.cross(test_grid_data.normals[test_element], test_surface_gradients[:, i])
-                * test_normal_multipliers[test_element]
-            )
-
+    trial_surface_curls = _np.empty((n_trial_elements, 3, nshape_trial, n_quad_points), dtype=dtype)
+    trial_normals_vec = _np.empty((n_trial_elements, 3), dtype=dtype)
     for trial_index in range(n_trial_elements):
         trial_element = trial_elements[trial_index]
-        trial_surface_gradients = trial_grid_data.jac_inv_trans[trial_element] @ reference_gradient
-        for i in range(3):
-            trial_surface_curls[trial_index, :, i] = (
-                _np.cross(
-                    trial_grid_data.normals[trial_element],
-                    trial_surface_gradients[:, i],
-                )
-                * trial_normal_multipliers[trial_element]
-            )
+        trial_normal = trial_grid_data.normals[trial_element] * trial_normal_multipliers[trial_element]
+        trial_normals_vec[trial_index] = trial_normal
+        trial_surface_gradients = trial_basis_gradient(
+            trial_element,
+            trial_shapeset_gradient,
+            quad_points,
+            trial_grid_data,
+            trial_multipliers,
+            trial_normal_multipliers,
+        )
+        trial_surface_curls[trial_index] = _scalar_surface_curls_from_gradients(
+            trial_surface_gradients, trial_normal
+        )
 
     for i in _numba.prange(n_test_elements):
         test_element = test_elements[i]
         local_result = _np.zeros((n_trial_elements, nshape_test, nshape_trial), dtype=result_type)
         test_global_points = test_grid_data.local2global(test_element, quad_points)
         test_normal = test_grid_data.normals[test_element] * test_normal_multipliers[test_element]
+        test_surface_gradients = test_basis_gradient(
+            test_element,
+            test_shapeset_gradient,
+            quad_points,
+            test_grid_data,
+            test_multipliers,
+            test_normal_multipliers,
+        )
+        test_surface_curls = _scalar_surface_curls_from_gradients(test_surface_gradients, test_normal)
         local_factors = _np.empty(n_trial_elements * n_quad_points, dtype=test_global_points.dtype)
         tmp = _np.empty(n_trial_elements * n_quad_points, dtype=result_type)
         is_adjacent = _np.zeros(n_trial_elements, dtype=_np.bool_)
@@ -1301,17 +1328,20 @@ def helmholtz_hypersingular_regular(
             for trial_element_index in range(n_trial_elements):
                 if is_adjacent[trial_element_index]:
                     continue
-                trial_element = trial_elements[trial_element_index]
-                trial_normal = trial_grid_data.normals[trial_element] * trial_normal_multipliers[trial_element]
-                normal_prod = _np.dot(test_normal, trial_normal)
-                curl_product = test_surface_curls_trans[i] @ trial_surface_curls[trial_element_index]
+                normal_prod = _np.dot(test_normal, trial_normals_vec[trial_element_index])
                 for test_fun_index in range(nshape_test):
                     for trial_fun_index in range(nshape_trial):
                         for quad_point_index in range(n_quad_points):
+                            curl_product = 0.0
+                            for dim in range(3):
+                                curl_product += (
+                                    test_surface_curls[dim, test_fun_index, test_point_index]
+                                    * trial_surface_curls[trial_element_index, dim, trial_fun_index, quad_point_index]
+                                )
                             local_result[trial_element_index, test_fun_index, trial_fun_index] += tmp[
                                 trial_element_index * n_quad_points + quad_point_index
                             ] * (
-                                curl_product[test_fun_index, trial_fun_index]
+                                curl_product
                                 - wavenumber
                                 * wavenumber
                                 * local_test_fun_values[0, test_fun_index, test_point_index]
@@ -1354,10 +1384,13 @@ def modified_helmholtz_hypersingular_regular(
     grids_identical,
     test_shapeset,
     trial_shapeset,
+    test_shapeset_gradient,
+    trial_shapeset_gradient,
+    test_basis_gradient,
+    trial_basis_gradient,
     result,
 ):
     """Evaluate Modified Helmholtz hypersingular kernel."""
-    # Compute global points
     wavenumber = kernel_parameters[0]
     dtype = test_grid_data.vertices.dtype
     result_type = result.dtype
@@ -1378,37 +1411,38 @@ def modified_helmholtz_hypersingular_regular(
                 * trial_grid_data.integration_elements[trial_elements[trial_element_index]]
             )
 
-    reference_gradient = _np.array([[-1, 1, 0], [-1, 0, 1]], dtype=dtype)
-
-    test_surface_curls_trans = _np.empty((n_test_elements, 3, 3), dtype=dtype)
-    trial_surface_curls = _np.empty((n_trial_elements, 3, 3), dtype=dtype)
-
-    for test_index in range(n_test_elements):
-        test_element = test_elements[test_index]
-        test_surface_gradients = test_grid_data.jac_inv_trans[test_element] @ reference_gradient
-        for i in range(3):
-            test_surface_curls_trans[test_index, i, :] = (
-                _np.cross(test_grid_data.normals[test_element], test_surface_gradients[:, i])
-                * test_normal_multipliers[test_element]
-            )
-
+    trial_surface_curls = _np.empty((n_trial_elements, 3, nshape_trial, n_quad_points), dtype=dtype)
+    trial_normals_vec = _np.empty((n_trial_elements, 3), dtype=dtype)
     for trial_index in range(n_trial_elements):
         trial_element = trial_elements[trial_index]
-        trial_surface_gradients = trial_grid_data.jac_inv_trans[trial_element] @ reference_gradient
-        for i in range(3):
-            trial_surface_curls[trial_index, :, i] = (
-                _np.cross(
-                    trial_grid_data.normals[trial_element],
-                    trial_surface_gradients[:, i],
-                )
-                * trial_normal_multipliers[trial_element]
-            )
+        trial_normal = trial_grid_data.normals[trial_element] * trial_normal_multipliers[trial_element]
+        trial_normals_vec[trial_index] = trial_normal
+        trial_surface_gradients = trial_basis_gradient(
+            trial_element,
+            trial_shapeset_gradient,
+            quad_points,
+            trial_grid_data,
+            trial_multipliers,
+            trial_normal_multipliers,
+        )
+        trial_surface_curls[trial_index] = _scalar_surface_curls_from_gradients(
+            trial_surface_gradients, trial_normal
+        )
 
     for i in _numba.prange(n_test_elements):
         test_element = test_elements[i]
         local_result = _np.zeros((n_trial_elements, nshape_test, nshape_trial), dtype=result_type)
         test_global_points = test_grid_data.local2global(test_element, quad_points)
         test_normal = test_grid_data.normals[test_element] * test_normal_multipliers[test_element]
+        test_surface_gradients = test_basis_gradient(
+            test_element,
+            test_shapeset_gradient,
+            quad_points,
+            test_grid_data,
+            test_multipliers,
+            test_normal_multipliers,
+        )
+        test_surface_curls = _scalar_surface_curls_from_gradients(test_surface_gradients, test_normal)
         local_factors = _np.empty(n_trial_elements * n_quad_points, dtype=test_global_points.dtype)
         tmp = _np.empty(n_trial_elements * n_quad_points, dtype=result_type)
         is_adjacent = _np.zeros(n_trial_elements, dtype=_np.bool_)
@@ -1435,17 +1469,20 @@ def modified_helmholtz_hypersingular_regular(
             for trial_element_index in range(n_trial_elements):
                 if is_adjacent[trial_element_index]:
                     continue
-                trial_element = trial_elements[trial_element_index]
-                trial_normal = trial_grid_data.normals[trial_element] * trial_normal_multipliers[trial_element]
-                normal_prod = _np.dot(test_normal, trial_normal)
-                curl_product = test_surface_curls_trans[i] @ trial_surface_curls[trial_element_index]
+                normal_prod = _np.dot(test_normal, trial_normals_vec[trial_element_index])
                 for test_fun_index in range(nshape_test):
                     for trial_fun_index in range(nshape_trial):
                         for quad_point_index in range(n_quad_points):
+                            curl_product = 0.0
+                            for dim in range(3):
+                                curl_product += (
+                                    test_surface_curls[dim, test_fun_index, test_point_index]
+                                    * trial_surface_curls[trial_element_index, dim, trial_fun_index, quad_point_index]
+                                )
                             local_result[trial_element_index, test_fun_index, trial_fun_index] += tmp[
                                 trial_element_index * n_quad_points + quad_point_index
                             ] * (
-                                curl_product[test_fun_index, trial_fun_index]
+                                curl_product
                                 + wavenumber
                                 * wavenumber
                                 * local_test_fun_values[0, test_fun_index, test_point_index]
@@ -1540,19 +1577,22 @@ def laplace_hypersingular_singular(
     number_of_quad_points,
     test_normal_multipliers,
     trial_normal_multipliers,
+    test_multipliers,
+    trial_multipliers,
     nshape_test,
     nshape_trial,
     test_shapeset,
     trial_shapeset,
+    test_shapeset_gradient,
+    trial_shapeset_gradient,
+    test_basis_gradient,
+    trial_basis_gradient,
     kernel_evaluator,
     kernel_parameters,
     result,
 ):
     """Evaluate Laplace hypersingular singular kernel."""
-    dtype = grid_data.vertices.dtype
     nelements = len(test_elements)
-
-    reference_gradient = _np.array([[-1, 1, 0], [-1, 0, 1]], dtype=dtype)
 
     for index in _numba.prange(nelements):
         test_element = test_elements[index]
@@ -1565,27 +1605,28 @@ def laplace_hypersingular_singular(
         trial_local_points = trial_points[:, trial_offset : trial_offset + npoints]
         test_global_points = grid_data.local2global(test_element, test_local_points)
         trial_global_points = grid_data.local2global(trial_element, trial_local_points)
-        # test_fun_values = test_shapeset(
-        #     test_points[:, test_offset : test_offset + npoints]
-        # )
-        # trial_fun_values = trial_shapeset(
-        #     trial_points[:, trial_offset : trial_offset + npoints]
-        # )
-
-        test_surface_gradient = grid_data.jac_inv_trans[test_element] @ reference_gradient
-        trial_surface_gradient = grid_data.jac_inv_trans[trial_element] @ reference_gradient
 
         test_normal = grid_data.normals[test_element] * test_normal_multipliers[test_element]
         trial_normal = grid_data.normals[trial_element] * trial_normal_multipliers[trial_element]
 
-        test_surface_curl_trans = _np.empty((3, 3), dtype=dtype)
-        trial_surface_curl = _np.empty((3, 3), dtype=dtype)
-
-        for fun_index in range(3):
-            test_surface_curl_trans[fun_index, :] = _np.cross(test_normal, test_surface_gradient[:, fun_index])
-            trial_surface_curl[:, fun_index] = _np.cross(trial_normal, trial_surface_gradient[:, fun_index])
-
-        surface_curl_products = test_surface_curl_trans @ trial_surface_curl
+        test_surface_gradients = test_basis_gradient(
+            test_element,
+            test_shapeset_gradient,
+            test_local_points,
+            grid_data,
+            test_multipliers,
+            test_normal_multipliers,
+        )
+        trial_surface_gradients = trial_basis_gradient(
+            trial_element,
+            trial_shapeset_gradient,
+            trial_local_points,
+            grid_data,
+            trial_multipliers,
+            trial_normal_multipliers,
+        )
+        test_surface_curls = _scalar_surface_curls_from_gradients(test_surface_gradients, test_normal)
+        trial_surface_curls = _scalar_surface_curls_from_gradients(trial_surface_gradients, trial_normal)
 
         kernel_values = kernel_evaluator(
             test_global_points,
@@ -1598,13 +1639,17 @@ def laplace_hypersingular_singular(
         for test_fun_index in range(nshape_test):
             for trial_fun_index in range(nshape_trial):
                 for point_index in range(npoints):
+                    curl_product = 0.0
+                    for dim in range(3):
+                        curl_product += (
+                            test_surface_curls[dim, test_fun_index, point_index]
+                            * trial_surface_curls[dim, trial_fun_index, point_index]
+                        )
                     result[nshape_trial * nshape_test * index + test_fun_index * nshape_trial + trial_fun_index] += (
-                        kernel_values[point_index] * quad_weights[weights_offset + point_index]
+                        kernel_values[point_index] * curl_product * quad_weights[weights_offset + point_index]
                     )
                 result[nshape_trial * nshape_test * index + test_fun_index * nshape_trial + trial_fun_index] *= (
-                    grid_data.integration_elements[test_element]
-                    * grid_data.integration_elements[trial_element]
-                    * surface_curl_products[test_fun_index, trial_fun_index]
+                    grid_data.integration_elements[test_element] * grid_data.integration_elements[trial_element]
                 )
 
 
@@ -1622,19 +1667,22 @@ def helmholtz_hypersingular_singular(
     number_of_quad_points,
     test_normal_multipliers,
     trial_normal_multipliers,
+    test_multipliers,
+    trial_multipliers,
     nshape_test,
     nshape_trial,
     test_shapeset,
     trial_shapeset,
+    test_shapeset_gradient,
+    trial_shapeset_gradient,
+    test_basis_gradient,
+    trial_basis_gradient,
     kernel_evaluator,
     kernel_parameters,
     result,
 ):
     """Evaluate Helmholtz hypersingular singular kernel."""
-    dtype = grid_data.vertices.dtype
     nelements = len(test_elements)
-
-    reference_gradient = _np.array([[-1, 1, 0], [-1, 0, 1]], dtype=dtype)
 
     for index in _numba.prange(nelements):
         wavenumber = kernel_parameters[0] + 1j * kernel_parameters[1]
@@ -1651,22 +1699,29 @@ def helmholtz_hypersingular_singular(
         test_fun_values = test_shapeset(test_points[:, test_offset : test_offset + npoints])
         trial_fun_values = trial_shapeset(trial_points[:, trial_offset : trial_offset + npoints])
 
-        test_surface_gradient = grid_data.jac_inv_trans[test_element] @ reference_gradient
-        trial_surface_gradient = grid_data.jac_inv_trans[trial_element] @ reference_gradient
-
         test_normal = grid_data.normals[test_element] * test_normal_multipliers[test_element]
         trial_normal = grid_data.normals[trial_element] * trial_normal_multipliers[trial_element]
 
         normal_product = _np.dot(test_normal, trial_normal)
 
-        test_surface_curl_trans = _np.empty((3, 3), dtype=dtype)
-        trial_surface_curl = _np.empty((3, 3), dtype=dtype)
-
-        for fun_index in range(3):
-            test_surface_curl_trans[fun_index, :] = _np.cross(test_normal, test_surface_gradient[:, fun_index])
-            trial_surface_curl[:, fun_index] = _np.cross(trial_normal, trial_surface_gradient[:, fun_index])
-
-        surface_curl_products = test_surface_curl_trans @ trial_surface_curl
+        test_surface_gradients = test_basis_gradient(
+            test_element,
+            test_shapeset_gradient,
+            test_local_points,
+            grid_data,
+            test_multipliers,
+            test_normal_multipliers,
+        )
+        trial_surface_gradients = trial_basis_gradient(
+            trial_element,
+            trial_shapeset_gradient,
+            trial_local_points,
+            grid_data,
+            trial_multipliers,
+            trial_normal_multipliers,
+        )
+        test_surface_curls = _scalar_surface_curls_from_gradients(test_surface_gradients, test_normal)
+        trial_surface_curls = _scalar_surface_curls_from_gradients(trial_surface_gradients, trial_normal)
 
         kernel_values = kernel_evaluator(
             test_global_points,
@@ -1679,10 +1734,16 @@ def helmholtz_hypersingular_singular(
         for test_fun_index in range(nshape_test):
             for trial_fun_index in range(nshape_trial):
                 for point_index in range(npoints):
+                    curl_product = 0.0
+                    for dim in range(3):
+                        curl_product += (
+                            test_surface_curls[dim, test_fun_index, point_index]
+                            * trial_surface_curls[dim, trial_fun_index, point_index]
+                        )
                     result[nshape_trial * nshape_test * index + test_fun_index * nshape_trial + trial_fun_index] += (
                         kernel_values[point_index]
                         * (
-                            surface_curl_products[test_fun_index, trial_fun_index]
+                            curl_product
                             - wavenumber
                             * wavenumber
                             * test_fun_values[0, test_fun_index, point_index]
@@ -1710,19 +1771,22 @@ def modified_helmholtz_hypersingular_singular(
     number_of_quad_points,
     test_normal_multipliers,
     trial_normal_multipliers,
+    test_multipliers,
+    trial_multipliers,
     nshape_test,
     nshape_trial,
     test_shapeset,
     trial_shapeset,
+    test_shapeset_gradient,
+    trial_shapeset_gradient,
+    test_basis_gradient,
+    trial_basis_gradient,
     kernel_evaluator,
     kernel_parameters,
     result,
 ):
     """Singular evaluator."""
-    dtype = grid_data.vertices.dtype
     nelements = len(test_elements)
-
-    reference_gradient = _np.array([[-1, 1, 0], [-1, 0, 1]], dtype=dtype)
 
     for index in _numba.prange(nelements):
         wavenumber = kernel_parameters[0]
@@ -1739,22 +1803,29 @@ def modified_helmholtz_hypersingular_singular(
         test_fun_values = test_shapeset(test_points[:, test_offset : test_offset + npoints])
         trial_fun_values = trial_shapeset(trial_points[:, trial_offset : trial_offset + npoints])
 
-        test_surface_gradient = grid_data.jac_inv_trans[test_element] @ reference_gradient
-        trial_surface_gradient = grid_data.jac_inv_trans[trial_element] @ reference_gradient
-
         test_normal = grid_data.normals[test_element] * test_normal_multipliers[test_element]
         trial_normal = grid_data.normals[trial_element] * trial_normal_multipliers[trial_element]
 
         normal_product = _np.dot(test_normal, trial_normal)
 
-        test_surface_curl_trans = _np.empty((3, 3), dtype=dtype)
-        trial_surface_curl = _np.empty((3, 3), dtype=dtype)
-
-        for fun_index in range(3):
-            test_surface_curl_trans[fun_index, :] = _np.cross(test_normal, test_surface_gradient[:, fun_index])
-            trial_surface_curl[:, fun_index] = _np.cross(trial_normal, trial_surface_gradient[:, fun_index])
-
-        surface_curl_products = test_surface_curl_trans @ trial_surface_curl
+        test_surface_gradients = test_basis_gradient(
+            test_element,
+            test_shapeset_gradient,
+            test_local_points,
+            grid_data,
+            test_multipliers,
+            test_normal_multipliers,
+        )
+        trial_surface_gradients = trial_basis_gradient(
+            trial_element,
+            trial_shapeset_gradient,
+            trial_local_points,
+            grid_data,
+            trial_multipliers,
+            trial_normal_multipliers,
+        )
+        test_surface_curls = _scalar_surface_curls_from_gradients(test_surface_gradients, test_normal)
+        trial_surface_curls = _scalar_surface_curls_from_gradients(trial_surface_gradients, trial_normal)
 
         kernel_values = kernel_evaluator(
             test_global_points,
@@ -1767,10 +1838,16 @@ def modified_helmholtz_hypersingular_singular(
         for test_fun_index in range(nshape_test):
             for trial_fun_index in range(nshape_trial):
                 for point_index in range(npoints):
+                    curl_product = 0.0
+                    for dim in range(3):
+                        curl_product += (
+                            test_surface_curls[dim, test_fun_index, point_index]
+                            * trial_surface_curls[dim, trial_fun_index, point_index]
+                        )
                     result[nshape_trial * nshape_test * index + test_fun_index * nshape_trial + trial_fun_index] += (
                         kernel_values[point_index]
                         * (
-                            surface_curl_products[test_fun_index, trial_fun_index]
+                            curl_product
                             + wavenumber
                             * wavenumber
                             * test_fun_values[0, test_fun_index, point_index]

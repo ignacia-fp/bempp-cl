@@ -31,28 +31,59 @@ def singular_assembler(
     # precision = operator_descriptor.precision
     precision = "double"
     dtype = get_type(precision).real
+    kernel_options_array = _np.array(kernel_options, dtype=dtype)
+    is_hypersingular = operator_descriptor.assembly_type.endswith("hypersingular")
 
-    numba_assembly_function(
-        grid.data(precision),
-        test_points,
-        trial_points,
-        quad_weights,
-        test_elements,
-        trial_elements,
-        test_offsets,
-        trial_offsets,
-        weights_offsets,
-        number_of_quad_points,
-        dual_to_range.normal_multipliers,
-        domain.normal_multipliers,
-        dual_to_range.number_of_shape_functions,
-        domain.number_of_shape_functions,
-        dual_to_range.shapeset.evaluate,
-        domain.shapeset.evaluate,
-        numba_kernel_function,
-        _np.array(kernel_options, dtype=dtype),
-        result,
-    )
+    if is_hypersingular:
+        numba_assembly_function(
+            grid.data(precision),
+            test_points,
+            trial_points,
+            quad_weights,
+            test_elements,
+            trial_elements,
+            test_offsets,
+            trial_offsets,
+            weights_offsets,
+            number_of_quad_points,
+            dual_to_range.normal_multipliers,
+            domain.normal_multipliers,
+            dual_to_range.local_multipliers.astype(dtype),
+            domain.local_multipliers.astype(dtype),
+            dual_to_range.number_of_shape_functions,
+            domain.number_of_shape_functions,
+            dual_to_range.shapeset.evaluate,
+            domain.shapeset.evaluate,
+            dual_to_range.shapeset.gradient,
+            domain.shapeset.gradient,
+            dual_to_range.numba_surface_gradient,
+            domain.numba_surface_gradient,
+            numba_kernel_function,
+            kernel_options_array,
+            result,
+        )
+    else:
+        numba_assembly_function(
+            grid.data(precision),
+            test_points,
+            trial_points,
+            quad_weights,
+            test_elements,
+            trial_elements,
+            test_offsets,
+            trial_offsets,
+            weights_offsets,
+            number_of_quad_points,
+            dual_to_range.normal_multipliers,
+            domain.normal_multipliers,
+            dual_to_range.number_of_shape_functions,
+            domain.number_of_shape_functions,
+            dual_to_range.shapeset.evaluate,
+            domain.shapeset.evaluate,
+            numba_kernel_function,
+            kernel_options_array,
+            result,
+        )
 
 
 def dense_assembler(device_interface, operator_descriptor, domain, dual_to_range, parameters, result):
@@ -86,9 +117,10 @@ def dense_assembler(device_interface, operator_descriptor, domain, dual_to_range
     nshape_test = dual_to_range.number_of_shape_functions
     nshape_trial = domain.number_of_shape_functions
     grids_identical = domain.grid == dual_to_range.grid
+    is_hypersingular = operator_descriptor.assembly_type.endswith("hypersingular")
 
     for test_color_index in range(number_of_test_colors):
-        numba_assembly_function_regular(
+        common_args = (
             dual_to_range.grid.data(precision),
             domain.grid.data(precision),
             nshape_test,
@@ -108,8 +140,19 @@ def dense_assembler(device_interface, operator_descriptor, domain, dual_to_range
             grids_identical,
             dual_to_range.shapeset.evaluate,
             domain.shapeset.evaluate,
-            result,
         )
+
+        if is_hypersingular:
+            numba_assembly_function_regular(
+                *common_args,
+                dual_to_range.shapeset.gradient,
+                domain.shapeset.gradient,
+                dual_to_range.numba_surface_gradient,
+                domain.numba_surface_gradient,
+                result,
+            )
+        else:
+            numba_assembly_function_regular(*common_args, result)
 
 
 def potential_assembler(device_interface, space, operator_descriptor, points, parameters):

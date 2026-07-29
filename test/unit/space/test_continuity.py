@@ -7,7 +7,7 @@ import numpy as np
 local_vertices = [[0, 0], [1, 0], [0, 1]]
 
 
-@pytest.mark.parametrize("space_type,degree", [("P", 1)])
+@pytest.mark.parametrize("space_type,degree", [("P", 1), ("P", 2)])
 def test_H1_continuity(space_type, degree):
     """Test that BC spaces have continuous normal components."""
     grid = bempp_cl.api.shapes.sphere(h=0.2)

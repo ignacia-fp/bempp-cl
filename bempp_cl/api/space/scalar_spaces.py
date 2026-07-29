@@ -216,6 +216,98 @@ def p1_continuous_function_space(
 
 
 @_timeit
+def p2_discontinuous_function_space(
+    grid,
+    support_elements=None,
+    segments=None,
+    swapped_normals=None,
+    include_boundary_dofs=None,
+    truncate_at_segment_edge=None,
+):
+    """Define a discontinuous space of piecewise quadratic functions."""
+    from .space import SpaceBuilder, _process_segments
+
+    if include_boundary_dofs is not None:
+        log("Setting include_boundary_dofs has no effect on this space type.", "warning")
+    if truncate_at_segment_edge is not None:
+        log(
+            "Setting truncate_at_segment_edge has no effect on this space type.",
+            "warning",
+        )
+
+    support, normal_multipliers = _process_segments(grid, support_elements, segments, swapped_normals)
+
+    elements_in_support = _np.flatnonzero(support)
+    support_size = len(elements_in_support)
+
+    local2global = _np.zeros((grid.number_of_elements, 6), dtype="uint32")
+    local2global[support] = _np.arange(6 * support_size).reshape(support_size, 6)
+
+    local_multipliers = _np.zeros((grid.number_of_elements, 6), dtype="float64")
+    local_multipliers[support] = 1
+
+    return (
+        SpaceBuilder(grid)
+        .set_codomain_dimension(1)
+        .set_support(support)
+        .set_normal_multipliers(normal_multipliers)
+        .set_order(2)
+        .set_is_localised(True)
+        .set_shapeset("p2_discontinuous")
+        .set_identifier("p2_discontinuous")
+        .set_local2global(local2global)
+        .set_local_multipliers(local_multipliers)
+        .set_numba_surface_gradient(_numba_p2_surface_gradient)
+        .build()
+    )
+
+
+@_timeit
+def p2_continuous_function_space(
+    grid,
+    support_elements=None,
+    segments=None,
+    swapped_normals=None,
+    include_boundary_dofs=False,
+    truncate_at_segment_edge=True,
+):
+    """Define a space of continuous piecewise quadratic functions."""
+    from .space import SpaceBuilder, _process_segments
+    from bempp_cl.api.utils.helpers import serialise_list_of_lists
+
+    support, normal_multipliers = _process_segments(grid, support_elements, segments, swapped_normals)
+
+    vertex_neighbors, vertex_index_ptr = grid.vertex_neighbors
+    edge_neighbors, edge_index_ptr = serialise_list_of_lists(grid.edge_neighbors)
+
+    local2global, local_multipliers, support = _compute_p2_dof_map(
+        grid.data(),
+        support,
+        include_boundary_dofs,
+        truncate_at_segment_edge,
+        vertex_neighbors,
+        vertex_index_ptr,
+        edge_neighbors,
+        edge_index_ptr,
+    )
+
+    return (
+        SpaceBuilder(grid)
+        .set_codomain_dimension(1)
+        .set_support(support)
+        .set_normal_multipliers(normal_multipliers)
+        .set_order(2)
+        .set_is_localised(False)
+        .set_shapeset("p2_discontinuous")
+        .set_identifier("p2_continuous")
+        .set_local2global(local2global)
+        .set_local_multipliers(local_multipliers)
+        .set_numba_surface_gradient(_numba_p2_surface_gradient)
+        .build()
+    )
+
+
+@_timeit
 def p1_barycentric_continuous_function_space(coarse_space):
     """Define a space of piecewise constant functions over a barycentric grid."""
     from .space import SpaceBuilder
@@ -425,6 +517,102 @@ def _compute_p1_dof_map(
     return local2global_final, local_multipliers, support_final
 
 
+@_timeit
+@_numba.njit(cache=True)
+def _compute_p2_dof_map(
+    grid_data,
+    support,
+    include_boundary_dofs,
+    truncate_at_segment_edge,
+    vertex_neighbors,
+    vertex_index_ptr,
+    edge_neighbors,
+    edge_index_ptr,
+):
+    """Compute the local2global and local_multipliers maps for P2 space."""
+
+    def find_index(array, value):
+        """Return first position of value in array."""
+        for index, val in enumerate(array):
+            if val == value:
+                return index
+        return -1
+
+    elements_in_support = []
+    for index, val in enumerate(support):
+        if val:
+            elements_in_support.append(index)
+
+    number_of_elements = grid_data.elements.shape[1]
+    number_of_vertices = grid_data.vertices.shape[1]
+    number_of_edges = grid_data.edges.shape[1]
+
+    local2global = -_np.ones((number_of_elements, 6), dtype=_np.int32)
+
+    vertex_is_dof = _np.zeros(number_of_vertices, dtype=_np.bool_)
+    edge_is_dof = _np.zeros(number_of_edges, dtype=_np.bool_)
+    extended_support = []
+
+    for element_index in elements_in_support:
+        for local_index in range(3):
+            vertex = grid_data.elements[local_index, element_index]
+            neighbors = vertex_neighbors[vertex_index_ptr[vertex] : vertex_index_ptr[vertex + 1]]
+            non_support_neighbors = [n for n in neighbors if not support[n]]
+            node_is_interior = len(non_support_neighbors) == 0 and not grid_data.vertex_on_boundary[vertex]
+            if include_boundary_dofs or node_is_interior:
+                local2global[element_index, local_index] = vertex
+                vertex_is_dof[vertex] = True
+            if len(non_support_neighbors) > 0 and not truncate_at_segment_edge and include_boundary_dofs:
+                for en in non_support_neighbors:
+                    extended_support.append(en)
+                    other_local_index = find_index(grid_data.elements[:, en], vertex)
+                    local2global[en, other_local_index] = vertex
+
+        for local_edge_index in range(3):
+            edge = grid_data.element_edges[local_edge_index, element_index]
+            neighbors = edge_neighbors[edge_index_ptr[edge] : edge_index_ptr[edge + 1]]
+            non_support_neighbors = [n for n in neighbors if not support[n]]
+            edge_is_interior = len(non_support_neighbors) == 0 and len(neighbors) > 1
+            if include_boundary_dofs or edge_is_interior:
+                local2global[element_index, 3 + local_edge_index] = number_of_vertices + edge
+                edge_is_dof[edge] = True
+            if len(non_support_neighbors) > 0 and not truncate_at_segment_edge and include_boundary_dofs:
+                for en in non_support_neighbors:
+                    extended_support.append(en)
+                    other_local_index = find_index(grid_data.element_edges[:, en], edge)
+                    local2global[en, 3 + other_local_index] = number_of_vertices + edge
+
+    support_final = _np.zeros(number_of_elements, dtype=_np.bool_)
+    local2global_final = _np.zeros((number_of_elements, 6), dtype=_np.uint32)
+    local_multipliers = _np.zeros((number_of_elements, 6), dtype=_np.float64)
+
+    dofs = -_np.ones(number_of_vertices + number_of_edges)
+    used_vertex_dofs = _np.flatnonzero(vertex_is_dof)
+    used_edge_dofs = _np.flatnonzero(edge_is_dof)
+    number_of_vertex_dofs = len(used_vertex_dofs)
+    dofs[used_vertex_dofs] = _np.arange(number_of_vertex_dofs)
+    dofs[number_of_vertices + used_edge_dofs] = number_of_vertex_dofs + _np.arange(len(used_edge_dofs))
+
+    elements_in_support.extend(set(extended_support))
+
+    for element_index in elements_in_support:
+        for local_index in range(6):
+            dof_index = local2global[element_index, local_index]
+            if dof_index == -1:
+                continue
+            mapped_dof = dofs[dof_index]
+            support_final[element_index] = True
+            local2global_final[element_index, local_index] = mapped_dof
+            local_multipliers[element_index, local_index] = 1
+        if support_final[element_index]:
+            max_dof = _np.max(local2global_final[element_index])
+            for local_index in range(6):
+                if local2global[element_index, local_index] == -1:
+                    local2global_final[element_index, local_index] = max_dof
+
+    return local2global_final, local_multipliers, support_final
+
+
 @_numba.njit
 def _numba_p0_surface_gradient(
     element_index,
@@ -451,5 +639,22 @@ def _numba_p1_surface_gradient(
     reference_values = shapeset_gradient(local_coordinates)
     result = _np.empty((1, 3, 3, local_coordinates.shape[1]), dtype=_np.float64)
     for index in range(3):
+        result[0, :, index, :] = grid_data.jac_inv_trans[element_index].dot(reference_values[0, :, index, :])
+    return result
+
+
+@_numba.njit
+def _numba_p2_surface_gradient(
+    element_index,
+    shapeset_gradient,
+    local_coordinates,
+    grid_data,
+    local_multipliers,
+    normal_multipliers,
+):
+    """Evaluate the surface gradient."""
+    reference_values = shapeset_gradient(local_coordinates)
+    result = _np.empty((1, 3, 6, local_coordinates.shape[1]), dtype=_np.float64)
+    for index in range(6):
         result[0, :, index, :] = grid_data.jac_inv_trans[element_index].dot(reference_values[0, :, index, :])
     return result

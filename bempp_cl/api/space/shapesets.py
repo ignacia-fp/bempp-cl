@@ -93,6 +93,59 @@ def _p1_disc_shapeset_gradient(local_coordinates):
 
 
 @_numba.njit
+def _p2_disc_shapeset_evaluate(local_coordinates):
+    """Evaluate P2 discontinuous shapeset."""
+    l1 = local_coordinates[0, :]
+    l2 = local_coordinates[1, :]
+    l0 = 1.0 - l1 - l2
+
+    return _np.expand_dims(
+        _np.vstack(
+            (
+                l0 * (2.0 * l0 - 1.0),
+                l1 * (2.0 * l1 - 1.0),
+                l2 * (2.0 * l2 - 1.0),
+                4.0 * l0 * l1,
+                4.0 * l2 * l0,
+                4.0 * l1 * l2,
+            )
+        ),
+        0,
+    )
+
+
+@_numba.njit
+def _p2_disc_shapeset_gradient(local_coordinates):
+    """Evaluate P2 discontinuous shapeset gradient."""
+    dtype = local_coordinates.dtype
+    x = local_coordinates[0, :]
+    y = local_coordinates[1, :]
+    npoints = local_coordinates.shape[1]
+
+    grad = _np.zeros((1, 2, 6, npoints), dtype=dtype)
+
+    grad[0, 0, 0, :] = 4.0 * x + 4.0 * y - 3.0
+    grad[0, 1, 0, :] = 4.0 * x + 4.0 * y - 3.0
+
+    grad[0, 0, 1, :] = 4.0 * x - 1.0
+    grad[0, 1, 1, :] = 0.0
+
+    grad[0, 0, 2, :] = 0.0
+    grad[0, 1, 2, :] = 4.0 * y - 1.0
+
+    grad[0, 0, 3, :] = 4.0 - 8.0 * x - 4.0 * y
+    grad[0, 1, 3, :] = -4.0 * x
+
+    grad[0, 0, 4, :] = -4.0 * y
+    grad[0, 1, 4, :] = 4.0 - 4.0 * x - 8.0 * y
+
+    grad[0, 0, 5, :] = 4.0 * y
+    grad[0, 1, 5, :] = 4.0 * x
+
+    return grad
+
+
+@_numba.njit
 def _rwg0_shapeset_evaluate(local_coordinates):
     """Evaluate RWG 0 shapeset."""
     dtype = local_coordinates.dtype
@@ -139,6 +192,13 @@ _SHAPESETS = {
         "gradient": _p1_disc_shapeset_gradient,
         "number_of_shape_functions": 3,
         "identifier": "p1_discontinuous",
+        "dimension": 1,
+    },
+    "p2_discontinuous": {
+        "evaluate": _p2_disc_shapeset_evaluate,
+        "gradient": _p2_disc_shapeset_gradient,
+        "number_of_shape_functions": 6,
+        "identifier": "p2_discontinuous",
         "dimension": 1,
     },
     "rwg0": {

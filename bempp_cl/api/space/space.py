@@ -47,10 +47,14 @@ def function_space(grid, kind, degree, scatter=True, **kwargs):
             space_f = scalar_spaces.p0_discontinuous_function_space
         if degree == 1:
             space_f = scalar_spaces.p1_discontinuous_function_space
+        if degree == 2:
+            space_f = scalar_spaces.p2_discontinuous_function_space
 
     if kind == "P":
         if degree == 1:
             space_f = scalar_spaces.p1_continuous_function_space
+        if degree == 2:
+            space_f = scalar_spaces.p2_continuous_function_space
 
     if kind == "DUAL":
         if degree == 0:

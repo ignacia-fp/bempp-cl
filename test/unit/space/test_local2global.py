@@ -21,7 +21,9 @@ import bempp_cl.api
     [
         ("DP", 0),
         ("DP", 1),
+        ("DP", 2),
         ("P", 1),
+        ("P", 2),
         ("DUAL", 0),
         ("DUAL", 1),
         ("RWG", 0),

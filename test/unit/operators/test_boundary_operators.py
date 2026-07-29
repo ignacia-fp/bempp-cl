@@ -11,7 +11,7 @@ from bempp_cl.api.operators.boundary import (
     sparse,
 )
 
-scalar_spaces = [("DP", 0), ("DP", 1), ("P", 1)]
+scalar_spaces = [("DP", 0), ("DP", 1), ("DP", 2), ("P", 1), ("P", 2)]
 div_spaces = [("RWG", 0)]
 curl_spaces = [("SNC", 0)]
 
@@ -96,18 +96,31 @@ def test_modified_helmholtz_operators(operator, wavenumber, type0, type1):
     op.weak_form()
 
 
+def test_dense_operators_with_transformed_scalar_spaces():
+    """Dense assembly should support transformed scalar spaces."""
+    grid = bempp_cl.api.shapes.regular_sphere(0)
+    dual0 = function_space(grid, "DUAL", 0)
+    p1 = function_space(grid, "P", 1)
+
+    laplace.single_layer(dual0, p1, dual0, assembler="dense").weak_form()
+    laplace.adjoint_double_layer(dual0, dual0, p1, assembler="dense").weak_form()
+    helmholtz.single_layer(dual0, p1, dual0, 1.5, assembler="dense").weak_form()
+    helmholtz.adjoint_double_layer(dual0, dual0, p1, 1.5, assembler="dense").weak_form()
+
+
 def test_hypersingular_operators():
     """Test the hypersingular operators."""
 
     grid = bempp_cl.api.shapes.regular_sphere(0)
 
-    space = function_space(grid, "P", 1)
+    for degree in [1, 2]:
+        space = function_space(grid, "P", degree)
 
-    bempp_cl.api.operators.boundary.laplace.hypersingular(space, space, space, assembler="dense").weak_form()
-    bempp_cl.api.operators.boundary.helmholtz.hypersingular(space, space, space, 1.5, assembler="dense").weak_form()
-    bempp_cl.api.operators.boundary.modified_helmholtz.hypersingular(
-        space, space, space, 1.5, assembler="dense"
-    ).weak_form()
+        bempp_cl.api.operators.boundary.laplace.hypersingular(space, space, space, assembler="dense").weak_form()
+        bempp_cl.api.operators.boundary.helmholtz.hypersingular(space, space, space, 1.5, assembler="dense").weak_form()
+        bempp_cl.api.operators.boundary.modified_helmholtz.hypersingular(
+            space, space, space, 1.5, assembler="dense"
+        ).weak_form()
 
 
 @pytest.mark.parametrize(

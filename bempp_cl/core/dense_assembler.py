@@ -17,10 +17,10 @@ class DenseAssembler(_assembler.AssemblerBase):
         from bempp_cl.api.assembly.discrete_boundary_operator import (
             DenseDiscreteBoundaryOperator,
         )
+        from bempp_cl.api.space.space import return_compatible_representation
         from bempp_cl.api.utils.helpers import promote_to_double_precision
 
-        if self.domain.requires_dof_transformation or self.dual_to_range.requires_dof_transformation:
-            raise ValueError("Spaces that require dof transformations not supported for dense assembly.")
+        domain, dual_to_range = return_compatible_representation(self.domain, self.dual_to_range)
 
         # (
         # numba_assembly_function_regular,
@@ -33,8 +33,8 @@ class DenseAssembler(_assembler.AssemblerBase):
         # ) = select_numba_kernels(operator_descriptor, mode="singular")
 
         mat = assemble_dense(
-            self.domain,
-            self.dual_to_range,
+            domain,
+            dual_to_range,
             self.parameters,
             operator_descriptor,
             device_interface,
@@ -42,6 +42,12 @@ class DenseAssembler(_assembler.AssemblerBase):
 
         if self.parameters.assembly.always_promote_to_double:
             mat = promote_to_double_precision(mat)
+
+        if domain.requires_dof_transformation:
+            mat = mat @ domain.dof_transformation.toarray()
+
+        if dual_to_range.requires_dof_transformation:
+            mat = dual_to_range.dof_transformation.T.toarray() @ mat
 
         return DenseDiscreteBoundaryOperator(mat)
 
@@ -55,8 +61,8 @@ def assemble_dense(domain, dual_to_range, parameters, operator_descriptor, devic
 
     precision = operator_descriptor.precision
 
-    rows = dual_to_range.global_dof_count
-    cols = domain.global_dof_count
+    rows = dual_to_range.grid_dof_count
+    cols = domain.grid_dof_count
 
     if operator_descriptor.is_complex:
         result_type = get_type(precision).complex
