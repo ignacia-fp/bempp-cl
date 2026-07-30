@@ -163,6 +163,28 @@ def hypersingular(
             precision,
         )
 
+    if domain.requires_dof_transformation or range_.requires_dof_transformation or dual_to_range.requires_dof_transformation:
+        return _common.create_operator_from_localised_spaces(
+            domain,
+            range_,
+            dual_to_range,
+            parameters,
+            lambda raw_domain, raw_range, raw_dual_to_range: _common.create_operator(
+                "helmholtz_hypersingular_boundary",
+                raw_domain,
+                raw_range,
+                raw_dual_to_range,
+                parameters,
+                assembler,
+                [_np.real(wavenumber), _np.imag(wavenumber)],
+                "helmholtz_single_layer",
+                "helmholtz_hypersingular",
+                device_interface,
+                precision,
+                True,
+            ),
+        )
+
     return _common.create_operator(
         "helmholtz_hypersingular_boundary",
         domain,

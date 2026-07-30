@@ -2,6 +2,7 @@
 
 import pytest
 import bempp_cl.api
+import numpy as np
 from bempp_cl.api import function_space
 from bempp_cl.api.operators.boundary import (
     laplace,
@@ -121,6 +122,29 @@ def test_hypersingular_operators():
         bempp_cl.api.operators.boundary.modified_helmholtz.hypersingular(
             space, space, space, 1.5, assembler="dense"
         ).weak_form()
+
+
+@pytest.mark.parametrize(
+    ("operator", "args"),
+    [
+        (laplace.hypersingular, ()),
+        (helmholtz.hypersingular, (1.5,)),
+        (modified_helmholtz.hypersingular, (1.5,)),
+    ],
+)
+def test_hypersingular_transformed_barycentric_space_matches_manual_compression(operator, args):
+    """Transformed barycentric hypersingular should equal explicit compression."""
+    grid = bempp_cl.api.shapes.regular_sphere(0)
+    space = function_space(grid, "P", 1).barycentric_representation()
+    raw_space = space.localised_space
+
+    actual = operator(space, space, space, *args, assembler="dense").weak_form().to_dense()
+    raw = operator(raw_space, raw_space, raw_space, *args, assembler="dense").weak_form().to_dense()
+
+    transform = space.dof_transformation.toarray()
+    expected = transform.transpose().conjugate() @ raw @ transform
+
+    assert np.allclose(actual, expected)
 
 
 @pytest.mark.parametrize(

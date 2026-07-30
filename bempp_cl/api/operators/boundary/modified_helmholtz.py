@@ -115,6 +115,28 @@ def hypersingular(
     if _np.imag(omega) != 0:
         raise ValueError("'omega' must be real.")
 
+    if domain.requires_dof_transformation or range_.requires_dof_transformation or dual_to_range.requires_dof_transformation:
+        return _common.create_operator_from_localised_spaces(
+            domain,
+            range_,
+            dual_to_range,
+            parameters,
+            lambda raw_domain, raw_range, raw_dual_to_range: _common.create_operator(
+                "modified_helmholtz_hypersingular_boundary",
+                raw_domain,
+                raw_range,
+                raw_dual_to_range,
+                parameters,
+                assembler,
+                [omega],
+                "modified_helmholtz_single_layer",
+                "modified_helmholtz_hypersingular",
+                device_interface,
+                precision,
+                False,
+            ),
+        )
+
     return _common.create_operator(
         "modified_helmholtz_hypersingular_boundary",
         domain,

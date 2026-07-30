@@ -64,6 +64,37 @@ def create_operator(
     return _boundary_operator.BoundaryOperatorWithAssembler(domain, range_, dual_to_range, assembler, descriptor)
 
 
+def create_operator_from_localised_spaces(domain, range_, dual_to_range, parameters, raw_builder):
+    """Create an operator by assembling on localised spaces and compressing back."""
+
+    class _LocalisedSpaceBoundaryOperator(_boundary_operator.BoundaryOperator):
+        def __init__(self):
+            super().__init__(domain, range_, dual_to_range, parameters)
+
+        def _assemble(self):
+            from bempp_cl.api.assembly.discrete_boundary_operator import (
+                SparseDiscreteBoundaryOperator,
+            )
+
+            raw_domain = domain.localised_space if domain.requires_dof_transformation else domain
+            raw_range = range_.localised_space if range_.requires_dof_transformation else range_
+            raw_dual_to_range = dual_to_range.localised_space if dual_to_range.requires_dof_transformation else dual_to_range
+
+            discrete = raw_builder(raw_domain, raw_range, raw_dual_to_range).weak_form()
+
+            if domain.requires_dof_transformation:
+                discrete = discrete * SparseDiscreteBoundaryOperator(domain.dof_transformation.tocsr())
+
+            if dual_to_range.requires_dof_transformation:
+                discrete = (
+                    SparseDiscreteBoundaryOperator(dual_to_range.dof_transformation.transpose().tocsr()) * discrete
+                )
+
+            return discrete
+
+    return _LocalisedSpaceBoundaryOperator()
+
+
 def create_multitrace_operator(
     identifier,
     domain,
