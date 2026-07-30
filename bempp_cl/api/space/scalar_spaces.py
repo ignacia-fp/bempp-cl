@@ -309,7 +309,7 @@ def p2_continuous_function_space(
 
 @_timeit
 def p1_barycentric_continuous_function_space(coarse_space):
-    """Define a space of piecewise constant functions over a barycentric grid."""
+    """Define a continuous P1 space represented on the barycentric refinement."""
     from .space import SpaceBuilder
     from scipy.sparse import coo_matrix
 
@@ -359,6 +359,12 @@ def p1_barycentric_continuous_function_space(coarse_space):
             ]
         ),
     ]
+
+    # The legacy coefficient tables are correct up to a cyclic shift of the six
+    # barycentric child triangles. Reorder them to match the actual child-element
+    # numbering used by grid.barycentric_refinement.
+    child_order = [1, 2, 3, 4, 5, 0]
+    coeffs = [values[child_order] for values in coeffs]
 
     coarse_dofs, bary_dofs, values = generate_p1_map(coarse_space.grid.data(), coarse_space.support_elements, coeffs)
 
