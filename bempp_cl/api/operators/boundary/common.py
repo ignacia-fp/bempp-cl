@@ -64,6 +64,25 @@ def create_operator(
     return _boundary_operator.BoundaryOperatorWithAssembler(domain, range_, dual_to_range, assembler, descriptor)
 
 
+def _same_grid_raw_space(space):
+    """Return a same-grid raw space without DOF transformation."""
+    import bempp_cl.api
+
+    if not space.requires_dof_transformation:
+        return space
+
+    kwargs = {"support_elements": space.support_elements, "scatter": False}
+
+    if space.identifier == "p0_discontinuous":
+        return bempp_cl.api.function_space(space.grid, "DP", 0, **kwargs)
+    if space.identifier == "p1_continuous":
+        return bempp_cl.api.function_space(space.grid, "DP", 1, **kwargs)
+    if space.identifier == "p2_continuous":
+        return bempp_cl.api.function_space(space.grid, "DP", 2, **kwargs)
+
+    raise ValueError(f"Unsupported transformed space identifier {space.identifier!r}.")
+
+
 def create_operator_from_localised_spaces(domain, range_, dual_to_range, parameters, raw_builder):
     """Create an operator by assembling on localised spaces and compressing back."""
 
@@ -76,9 +95,9 @@ def create_operator_from_localised_spaces(domain, range_, dual_to_range, paramet
                 SparseDiscreteBoundaryOperator,
             )
 
-            raw_domain = domain.localised_space if domain.requires_dof_transformation else domain
-            raw_range = range_.localised_space if range_.requires_dof_transformation else range_
-            raw_dual_to_range = dual_to_range.localised_space if dual_to_range.requires_dof_transformation else dual_to_range
+            raw_domain = _same_grid_raw_space(domain)
+            raw_range = _same_grid_raw_space(range_)
+            raw_dual_to_range = _same_grid_raw_space(dual_to_range)
 
             discrete = raw_builder(raw_domain, raw_range, raw_dual_to_range).weak_form()
 
