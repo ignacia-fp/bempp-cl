@@ -71,3 +71,75 @@ def test_p1_barycentric_representation_matches_nodal_embedding(helpers, precisio
 
     actual_block = transform[_np.ix_(row_indices, coarse_cols)]
     assert _np.allclose(actual_block, expected_block, rtol=helpers.default_tolerance(precision), atol=1e-12)
+
+
+def _evaluate_reference_p2_basis(points):
+    """Evaluate the reference P2 basis at a list of reference-triangle points."""
+    x = points[:, 0]
+    y = points[:, 1]
+    l0 = 1.0 - x - y
+    l1 = x
+    l2 = y
+    return _np.column_stack(
+        (
+            l0 * (2.0 * l0 - 1.0),
+            l1 * (2.0 * l1 - 1.0),
+            l2 * (2.0 * l2 - 1.0),
+            4.0 * l0 * l1,
+            4.0 * l2 * l0,
+            4.0 * l1 * l2,
+        )
+    )
+
+
+def test_p2_barycentric_representation_matches_nodal_embedding(helpers, precision):
+    """The P2 barycentric representation should match the exact nodal prolongation."""
+    import bempp_cl.api
+
+    grid = bempp_cl.api.shapes.regular_sphere(2)
+    space = bempp_cl.api.function_space(grid, "P", 2)
+    space_bary = space.barycentric_representation()
+
+    transform = _np.asarray(space_bary.dof_transformation.toarray())
+
+    parent_elem = int(space.support_elements[0])
+    coarse_cols = space.local2global[parent_elem]
+    bary_elems = 6 * parent_elem + _np.arange(6, dtype=int)
+
+    row_indices = []
+    expected_rows = []
+
+    v0 = _np.array([0.0, 0.0])
+    v1 = _np.array([1.0, 0.0])
+    v2 = _np.array([0.0, 1.0])
+    m01 = _np.array([0.5, 0.0])
+    m20 = _np.array([0.0, 0.5])
+    m12 = _np.array([0.5, 0.5])
+    bary = _np.array([1.0 / 3.0, 1.0 / 3.0])
+    bary_triangles = [
+        (v0, m01, bary),
+        (v1, bary, m01),
+        (v1, m12, bary),
+        (v2, bary, m12),
+        (v2, m20, bary),
+        (v0, bary, m20),
+    ]
+
+    for local_bary_elem, _ in enumerate(bary_elems):
+        row_indices.extend(6 * bary_elems[local_bary_elem] + _np.arange(6, dtype=int))
+        a, b, c = bary_triangles[local_bary_elem]
+        nodes = _np.vstack(
+            (
+                a,
+                b,
+                c,
+                0.5 * (a + b),
+                0.5 * (c + a),
+                0.5 * (b + c),
+            )
+        )
+        expected_rows.extend(_evaluate_reference_p2_basis(nodes))
+
+    expected_block = _np.asarray(expected_rows, dtype=_np.float64)
+    actual_block = transform[_np.ix_(_np.asarray(row_indices, dtype=int), coarse_cols)]
+    assert _np.allclose(actual_block, expected_block, rtol=helpers.default_tolerance(precision), atol=1e-12)

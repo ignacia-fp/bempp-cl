@@ -302,6 +302,127 @@ def p2_continuous_function_space(
         .set_identifier("p2_continuous")
         .set_local2global(local2global)
         .set_local_multipliers(local_multipliers)
+        .set_barycentric_representation(p2_barycentric_continuous_function_space)
+        .set_numba_surface_gradient(_numba_p2_surface_gradient)
+        .build()
+    )
+
+
+def _evaluate_reference_p2_basis(points):
+    """Evaluate the reference P2 Lagrange basis at given triangle points."""
+    x = points[:, 0]
+    y = points[:, 1]
+    l0 = 1.0 - x - y
+    l1 = x
+    l2 = y
+    return _np.column_stack(
+        (
+            l0 * (2.0 * l0 - 1.0),
+            l1 * (2.0 * l1 - 1.0),
+            l2 * (2.0 * l2 - 1.0),
+            4.0 * l0 * l1,
+            4.0 * l2 * l0,
+            4.0 * l1 * l2,
+        )
+    )
+
+
+def _p2_barycentric_block():
+    """Return the parent-to-barycentric local P2 prolongation block."""
+    v0 = _np.array([0.0, 0.0])
+    v1 = _np.array([1.0, 0.0])
+    v2 = _np.array([0.0, 1.0])
+    m01 = _np.array([0.5, 0.0])
+    m20 = _np.array([0.0, 0.5])
+    m12 = _np.array([0.5, 0.5])
+    bary = _np.array([1.0 / 3.0, 1.0 / 3.0])
+    bary_triangles = [
+        (v0, m01, bary),
+        (v1, bary, m01),
+        (v1, m12, bary),
+        (v2, bary, m12),
+        (v2, m20, bary),
+        (v0, bary, m20),
+    ]
+
+    block = _np.zeros((36, 6), dtype=_np.float64)
+    for tri_index, (a, b, c) in enumerate(bary_triangles):
+        nodes = _np.vstack(
+            (
+                a,
+                b,
+                c,
+                0.5 * (a + b),
+                0.5 * (c + a),
+                0.5 * (b + c),
+            )
+        )
+        block[6 * tri_index : 6 * (tri_index + 1), :] = _evaluate_reference_p2_basis(nodes)
+    return block
+
+
+@_timeit
+def p2_barycentric_continuous_function_space(coarse_space):
+    """Define a continuous P2 space represented on the barycentric refinement."""
+    from .space import SpaceBuilder
+    from scipy.sparse import coo_matrix
+
+    number_of_support_elements = coarse_space.number_of_support_elements
+    bary_grid_number_of_elements = 6 * coarse_space.grid.number_of_elements
+    bary_support_elements = 6 * _np.repeat(coarse_space.support_elements, 6) + _np.tile(
+        _np.arange(6), number_of_support_elements
+    )
+    bary_support_size = len(bary_support_elements)
+
+    support = _np.zeros(bary_grid_number_of_elements, dtype=_np.bool_)
+    support[bary_support_elements] = True
+
+    normal_multipliers = _np.repeat(coarse_space.normal_multipliers, 6)
+
+    local2global = _np.zeros((bary_grid_number_of_elements, 6), dtype="uint32")
+    local_multipliers = _np.zeros((bary_grid_number_of_elements, 6), dtype="uint32")
+    local2global[support] = _np.arange(6 * bary_support_size).reshape(bary_support_size, 6)
+    local_multipliers[support] = 1
+
+    block = _p2_barycentric_block()
+    rows_per_element, cols_per_element = _np.indices(block.shape)
+    rows_per_element = rows_per_element.ravel()
+    cols_per_element = cols_per_element.ravel()
+    values_per_element = block.ravel()
+
+    total_entries = number_of_support_elements * block.size
+    bary_dofs = _np.empty(total_entries, dtype=_np.uint32)
+    coarse_dofs = _np.empty(total_entries, dtype=_np.uint32)
+    values = _np.empty(total_entries, dtype=_np.float64)
+
+    count = 0
+    for elem_index in range(number_of_support_elements):
+        bary_dofs[count : count + block.size] = 36 * elem_index + rows_per_element
+        coarse_dofs[count : count + block.size] = 6 * elem_index + cols_per_element
+        values[count : count + block.size] = values_per_element
+        count += block.size
+
+    transform = coo_matrix(
+        (values, (bary_dofs, coarse_dofs)),
+        shape=(6 * bary_support_size, 6 * number_of_support_elements),
+        dtype=_np.float64,
+    ).tocsr()
+
+    dof_transformation = transform @ coarse_space.map_to_localised_space
+
+    return (
+        SpaceBuilder(coarse_space.grid.barycentric_refinement)
+        .set_codomain_dimension(1)
+        .set_support(support)
+        .set_normal_multipliers(normal_multipliers)
+        .set_order(2)
+        .set_is_localised(True)
+        .set_is_barycentric(True)
+        .set_shapeset("p2_discontinuous")
+        .set_identifier("p2_continuous")
+        .set_local2global(local2global)
+        .set_local_multipliers(local_multipliers)
+        .set_dof_transformation(dof_transformation)
         .set_numba_surface_gradient(_numba_p2_surface_gradient)
         .build()
     )
