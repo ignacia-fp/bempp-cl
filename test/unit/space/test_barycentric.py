@@ -144,6 +144,53 @@ def test_p2_barycentric_representation_matches_nodal_embedding(helpers, precisio
     assert _np.allclose(actual_block, expected_block, rtol=helpers.default_tolerance(precision), atol=1e-12)
 
 
+@pytest.mark.parametrize("order", [1, 2])
+def test_l2_projector_matches_actual_barycentric_embedding(order, helpers, precision):
+    """The L2 projector onto the actual barycentric space should reproduce the barycentric representation."""
+    import bempp_cl.api
+    from bempp_cl.api.utils.helpers import get_l2_projection_operator
+
+    grid = bempp_cl.api.shapes.regular_sphere(2)
+    coarse = bempp_cl.api.function_space(grid, "P", order)
+    bary_actual = bempp_cl.api.function_space(grid.barycentric_refinement, "P", order)
+    bary_repr = coarse.barycentric_representation()
+
+    projector = _np.asarray(get_l2_projection_operator(coarse, bary_actual).to_dense())
+    actual_lift = _np.asarray(bary_actual.map_to_localised_space.toarray()) @ projector
+    repr_lift = _np.asarray(bary_repr.dof_transformation.toarray())
+
+    assert _np.allclose(
+        actual_lift,
+        repr_lift,
+        rtol=helpers.default_tolerance(precision),
+        atol=1e-12,
+    )
+
+
+def test_l2_projector_dp0_to_barycentric_p1_satisfies_mass_equation(helpers, precision):
+    """The nested DP0 -> barycentric P1 projector should satisfy M_R P = M_RD."""
+    import bempp_cl.api
+    from bempp_cl.api.utils.helpers import (
+        get_l2_projection_operator,
+        get_mass_matrix,
+    )
+
+    grid = bempp_cl.api.shapes.regular_sphere(1)
+    source = bempp_cl.api.function_space(grid, "DP", 0)
+    target = bempp_cl.api.function_space(grid.barycentric_refinement, "P", 1)
+
+    projector = _np.asarray(get_l2_projection_operator(source, target).to_dense())
+    target_mass = _np.asarray(get_mass_matrix(target, target).to_dense())
+    mixed_mass = _np.asarray(get_mass_matrix(source, target).to_dense())
+
+    assert _np.allclose(
+        target_mass @ projector,
+        mixed_mass,
+        rtol=helpers.default_tolerance(precision),
+        atol=1e-12,
+    )
+
+
 def test_dual1_matches_legacy_localised_coefficients():
     """DUAL1 should reproduce the legacy localised barycentric coefficients."""
     import bempp_cl.api

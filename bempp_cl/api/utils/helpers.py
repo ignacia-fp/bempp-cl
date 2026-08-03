@@ -159,3 +159,30 @@ def get_inverse_mass_matrix(domain, dual_to_range):
         return domain.inverse_mass_matrix()
     else:
         return InverseSparseDiscreteBoundaryOperator(get_mass_matrix(domain, dual_to_range))
+
+
+def get_l2_projection_operator(domain, range_):
+    """
+    Return the coefficient-space L2 projector from ``domain`` to ``range_``.
+
+    This returns the discrete operator
+
+        P = M_R^{-1} M_{R,D},
+
+    where ``M_R`` is the mass matrix on the target space and ``M_{R,D}`` is the
+    mixed mass matrix between the domain and the target test space.
+
+    If one of the spaces lives on a barycentric refinement, then Bempp's
+    compatible barycentric representation is used automatically so long as the
+    resulting pair of spaces is defined on the same grid.
+    """
+    from bempp_cl.api.space.space import return_compatible_representation
+
+    comp_domain, comp_range = return_compatible_representation(domain, range_)
+
+    if comp_domain.grid != comp_range.grid:
+        raise ValueError(
+            "L2 projection requires the domain and target to admit a common grid representation."
+        )
+
+    return get_inverse_mass_matrix(comp_range, comp_range) * get_mass_matrix(comp_domain, comp_range)
