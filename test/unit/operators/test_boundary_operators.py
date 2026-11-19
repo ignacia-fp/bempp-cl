@@ -12,7 +12,7 @@ from bempp_cl.api.operators.boundary import (
     sparse,
 )
 
-scalar_spaces = [("DP", 0), ("DP", 1), ("DP", 2), ("P", 1), ("P", 2)]
+scalar_spaces = [("DP", 0), ("DP", 1), ("DP", 2), ("DP", 3), ("DP", 4), ("P", 1), ("P", 2), ("P", 3), ("P", 4)]
 div_spaces = [("RWG", 0)]
 curl_spaces = [("SNC", 0)]
 
@@ -114,7 +114,7 @@ def test_hypersingular_operators():
 
     grid = bempp_cl.api.shapes.regular_sphere(0)
 
-    for degree in [1, 2]:
+    for degree in [1, 2, 3, 4]:
         space = function_space(grid, "P", degree)
 
         bempp_cl.api.operators.boundary.laplace.hypersingular(space, space, space, assembler="dense").weak_form()
@@ -132,11 +132,12 @@ def test_hypersingular_operators():
         (modified_helmholtz.hypersingular, (1.5,)),
     ],
 )
-def test_hypersingular_transformed_barycentric_space_matches_manual_compression(operator, args):
+@pytest.mark.parametrize("degree", [1, 2, 3, 4])
+def test_hypersingular_transformed_barycentric_space_matches_manual_compression(operator, args, degree):
     """Transformed barycentric hypersingular should equal explicit compression."""
     grid = bempp_cl.api.shapes.regular_sphere(0)
-    space = function_space(grid, "P", 1).barycentric_representation()
-    raw_space = space.localised_space
+    space = function_space(grid, "P", degree).barycentric_representation()
+    raw_space = function_space(space.grid, "DP", degree, support_elements=space.support_elements)
 
     actual = operator(space, space, space, *args, assembler="dense").weak_form().to_dense()
     raw = operator(raw_space, raw_space, raw_space, *args, assembler="dense").weak_form().to_dense()

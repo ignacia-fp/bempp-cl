@@ -79,6 +79,10 @@ def _same_grid_raw_space(space):
         return bempp_cl.api.function_space(space.grid, "DP", 1, **kwargs)
     if space.identifier == "p2_continuous":
         return bempp_cl.api.function_space(space.grid, "DP", 2, **kwargs)
+    if space.identifier == "p3_continuous":
+        return bempp_cl.api.function_space(space.grid, "DP", 3, **kwargs)
+    if space.identifier == "p4_continuous":
+        return bempp_cl.api.function_space(space.grid, "DP", 4, **kwargs)
 
     raise ValueError(f"Unsupported transformed space identifier {space.identifier!r}.")
 

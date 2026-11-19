@@ -91,12 +91,12 @@ def hypersingular(
     precision=None,
 ):
     """Assemble the Laplace hypersingular boundary operator."""
-    valid_h1_shapesets = {"p1_discontinuous", "p2_discontinuous"}
+    valid_h1_shapesets = {"p1_discontinuous", "p2_discontinuous", "p3_discontinuous", "p4_discontinuous"}
     if domain.shapeset.identifier not in valid_h1_shapesets:
-        raise ValueError("Domain shapeset must be of type 'p1_discontinuous' or 'p2_discontinuous'.")
+        raise ValueError("Domain shapeset must be a discontinuous scalar Lagrange shapeset of degree 1 to 4.")
 
     if dual_to_range.shapeset.identifier not in valid_h1_shapesets:
-        raise ValueError("Dual to range shapeset must be of type 'p1_discontinuous' or 'p2_discontinuous'.")
+        raise ValueError("Dual to range shapeset must be a discontinuous scalar Lagrange shapeset of degree 1 to 4.")
 
     if domain.requires_dof_transformation or range_.requires_dof_transformation or dual_to_range.requires_dof_transformation:
         return _common.create_operator_from_localised_spaces(

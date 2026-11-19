@@ -144,12 +144,12 @@ def hypersingular(
     """Assemble the Helmholtz hypersingular boundary operator."""
     from .modified_helmholtz import hypersingular as _hypersingular
 
-    valid_h1_shapesets = {"p1_discontinuous", "p2_discontinuous"}
+    valid_h1_shapesets = {"p1_discontinuous", "p2_discontinuous", "p3_discontinuous", "p4_discontinuous"}
     if domain.shapeset.identifier not in valid_h1_shapesets:
-        raise ValueError("Domain shapeset must be of type 'p1_discontinuous' or 'p2_discontinuous'.")
+        raise ValueError("Domain shapeset must be a discontinuous scalar Lagrange shapeset of degree 1 to 4.")
 
     if dual_to_range.shapeset.identifier not in valid_h1_shapesets:
-        raise ValueError("Dual to range shapeset must be of type 'p1_discontinuous' or 'p2_discontinuous'.")
+        raise ValueError("Dual to range shapeset must be a discontinuous scalar Lagrange shapeset of degree 1 to 4.")
 
     if _np.real(wavenumber) == 0:
         return _hypersingular(

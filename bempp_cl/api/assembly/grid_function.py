@@ -368,7 +368,10 @@ class GridFunction(object):
         if self._coefficients is None:
             from bempp_cl.api.utils.helpers import get_inverse_mass_matrix
 
-            op = get_inverse_mass_matrix(self.space, self.dual_space)
+            # The projection may have used a non-default quadrature order. Use
+            # that same order for the inverse mass matrix, which is essential
+            # for higher-order scalar spaces.
+            op = get_inverse_mass_matrix(self.space, self.dual_space, self._parameters)
             self._coefficients = op @ self._projections
             self._representation = "primal"
 

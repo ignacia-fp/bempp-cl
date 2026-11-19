@@ -126,7 +126,7 @@ def numba_decorate(fun):
         )(fun)
 
 
-def get_mass_matrix(domain, dual_to_range):
+def get_mass_matrix(domain, dual_to_range, parameters=None):
     """
     Directly get a mass matrix.
 
@@ -138,13 +138,13 @@ def get_mass_matrix(domain, dual_to_range):
     """
     from bempp_cl.api.operators.boundary.sparse import identity
 
-    if domain == dual_to_range:
+    if domain == dual_to_range and parameters is None:
         return domain.mass_matrix()
     else:
-        return identity(domain, domain, dual_to_range).weak_form()
+        return identity(domain, domain, dual_to_range, parameters=parameters).weak_form()
 
 
-def get_inverse_mass_matrix(domain, dual_to_range):
+def get_inverse_mass_matrix(domain, dual_to_range, parameters=None):
     """
     Quickly get an inverse mass matrix operator.
 
@@ -155,10 +155,12 @@ def get_inverse_mass_matrix(domain, dual_to_range):
         InverseSparseDiscreteBoundaryOperator,
     )
 
-    if domain == dual_to_range:
+    if domain == dual_to_range and parameters is None:
         return domain.inverse_mass_matrix()
     else:
-        return InverseSparseDiscreteBoundaryOperator(get_mass_matrix(domain, dual_to_range))
+        return InverseSparseDiscreteBoundaryOperator(
+            get_mass_matrix(domain, dual_to_range, parameters=parameters)
+        )
 
 
 def get_l2_projection_operator(domain, range_):
