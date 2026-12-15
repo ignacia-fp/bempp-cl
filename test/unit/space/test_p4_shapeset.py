@@ -2,6 +2,9 @@
 
 import numpy as np
 
+import bempp_cl.api
+from bempp_cl.api import function_space
+from bempp_cl.api.operators.boundary import sparse
 from bempp_cl.api.space.shapesets import Shapeset
 
 
@@ -23,3 +26,22 @@ def test_p4_shapeset_is_nodal_and_forms_a_partition_of_unity():
     assert np.allclose(values, np.eye(15))
     assert np.allclose(values.sum(axis=0), 1.0)
     assert np.allclose(gradients.sum(axis=1), 0.0)
+
+
+def test_p4_mass_matrix_is_full_rank_with_default_quadrature():
+    """Assembly promotes unsafe default quadrature for quartic products."""
+    grid = bempp_cl.api.shapes.regular_sphere(0)
+    space = function_space(grid, "P", 4)
+    parameters = bempp_cl.api.DefaultParameters()
+
+    mass = np.asarray(
+        sparse.identity(space, space, space, parameters=parameters)
+        .weak_form()
+        .to_dense()
+    )
+
+    assert np.linalg.matrix_rank(mass) == space.global_dof_count
+    assert np.linalg.cond(mass) < 100.0
+    # Assembly must not silently modify a parameter object owned by a caller.
+    assert parameters.quadrature.regular == 4
+    assert parameters.quadrature.singular == 4

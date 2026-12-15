@@ -102,11 +102,25 @@ class AssemblerBase(object):
 
     def __init__(self, domain, dual_to_range, parameters=None):
         """Instantiate the base class."""
+        from copy import deepcopy
+
         import bempp_cl.api as api
 
         self._domain = domain
         self._dual_to_range = dual_to_range
-        self._parameters = api.assign_parameters(parameters)
+        self._parameters = deepcopy(api.assign_parameters(parameters))
+
+        # A Galerkin product of polynomial trial and test functions has degree
+        # domain.order + dual_to_range.order. Under-integrating this product
+        # makes high-order Gram matrices rank deficient (P3 needs at least 6,
+        # P4 at least 8), which in turn corrupts projections and strong forms.
+        minimum_order = domain.order + dual_to_range.order
+        self._parameters.quadrature.regular = max(
+            self._parameters.quadrature.regular, minimum_order
+        )
+        self._parameters.quadrature.singular = max(
+            self._parameters.quadrature.singular, minimum_order
+        )
 
     @property
     def domain(self):

@@ -82,8 +82,10 @@ def test_p34_modal_helmholtz_operators_are_finite_on_refined_sphere(degree):
     grid = bempp_cl.api.shapes.regular_sphere(0)
     space = function_space(grid, "P", degree)
     parameters = bempp_cl.api.DefaultParameters()
-    parameters.quadrature.regular = 8
-    parameters.quadrature.singular = 10
+    # Deliberately retain the unsafe historical defaults. The assembler must
+    # promote these to degree 6 for P3 and degree 8 for P4.
+    parameters.quadrature.regular = 4
+    parameters.quadrature.singular = 4
 
     mode = _mode_grid_function(space)
     coefficients = np.asarray(mode.coefficients).reshape(-1)
