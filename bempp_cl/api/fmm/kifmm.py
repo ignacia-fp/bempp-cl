@@ -366,9 +366,7 @@ class KifmmInterface(object):
             if potentials.scalar != _SCALAR_TYPE_C64:
                 raise ValueError("Unexpected KiFMM scalar type for Helmholtz evaluation.")
             raw = (
-                _np.ctypeslib.as_array(
-                    (_ct.c_double * (2 * potentials.len)).from_address(potentials.data)
-                )
+                _np.ctypeslib.as_array((_ct.c_double * potentials.len).from_address(potentials.data))
                 .copy()
                 .view(_np.complex128)
             )
