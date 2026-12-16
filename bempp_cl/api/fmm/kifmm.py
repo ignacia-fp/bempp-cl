@@ -14,6 +14,12 @@ class _FmmEvaluator(_ct.Structure):
     _fields_ = [("ctype", _ct.c_int), ("ctranslation_type", _ct.c_int), ("data", _ct.c_void_p)]
 
 
+class _ModifiedHelmholtzEvaluator(_ct.Structure):
+    """Opaque complex modified-Helmholtz KiFMM object."""
+
+    _fields_ = [("data", _ct.c_void_p)]
+
+
 class _Potential(_ct.Structure):
     """Potential data returned by KiFMM."""
 
@@ -126,6 +132,28 @@ def _configure_library(lib):
         _ct.c_size_t,
     ]
     lib.helmholtz_fft_f64_alloc.restype = _ct.POINTER(_FmmEvaluator)
+
+    lib.modified_helmholtz_fft_f64_alloc.argtypes = lib.helmholtz_fft_f64_alloc.argtypes
+    lib.modified_helmholtz_fft_f64_alloc.restype = _ct.POINTER(_ModifiedHelmholtzEvaluator)
+
+    lib.modified_helmholtz_evaluate.argtypes = [_ct.POINTER(_ModifiedHelmholtzEvaluator)]
+    lib.modified_helmholtz_evaluate.restype = None
+    lib.modified_helmholtz_clear.argtypes = [_ct.POINTER(_ModifiedHelmholtzEvaluator)]
+    lib.modified_helmholtz_clear.restype = None
+    lib.modified_helmholtz_attach_charges_unordered.argtypes = [
+        _ct.POINTER(_ModifiedHelmholtzEvaluator),
+        _ct.c_void_p,
+        _ct.c_size_t,
+    ]
+    lib.modified_helmholtz_attach_charges_unordered.restype = None
+    lib.modified_helmholtz_all_potentials.argtypes = [_ct.POINTER(_ModifiedHelmholtzEvaluator)]
+    lib.modified_helmholtz_all_potentials.restype = _ct.POINTER(_Potential)
+    lib.modified_helmholtz_global_indices_target_tree.argtypes = [
+        _ct.POINTER(_ModifiedHelmholtzEvaluator)
+    ]
+    lib.modified_helmholtz_global_indices_target_tree.restype = _ct.POINTER(_GlobalIndices)
+    lib.modified_helmholtz_free_evaluator.argtypes = [_ct.POINTER(_ModifiedHelmholtzEvaluator)]
+    lib.modified_helmholtz_free_evaluator.restype = None
 
     lib.evaluate.argtypes = [_ct.POINTER(_FmmEvaluator)]
     lib.evaluate.restype = _ct.c_void_p
@@ -245,7 +273,13 @@ class KifmmInterface(object):
             alloc = self._lib.helmholtz_fft_f64_alloc
             alloc_extra = (_ct.c_double(_np.real(wavenumber)),)
         elif mode == "modified_helmholtz":
-            raise ValueError("KiFMM backend does not support modified Helmholtz.")
+            if _np.imag(wavenumber) != 0 or _np.real(wavenumber) < 0:
+                raise ValueError("KiFMM expects a nonnegative real modified Helmholtz parameter.")
+            self._kernel_parameters = _np.array([_np.real(wavenumber)], dtype="float64")
+            self._charge_dtype = _np.complex128
+            self._potential_dtype = _np.complex128
+            alloc = self._lib.modified_helmholtz_fft_f64_alloc
+            alloc_extra = (_ct.c_double(_np.real(wavenumber)),)
         else:
             raise ValueError(f"Unsupported KiFMM mode '{mode}'.")
 
@@ -275,13 +309,28 @@ class KifmmInterface(object):
         if not self._fmm:
             raise RuntimeError("KiFMM allocation returned a null pointer.")
 
+        if mode == "modified_helmholtz":
+            self._clear = self._lib.modified_helmholtz_clear
+            self._attach_charges = self._lib.modified_helmholtz_attach_charges_unordered
+            self._evaluate_fmm = self._lib.modified_helmholtz_evaluate
+            self._all_potentials = self._lib.modified_helmholtz_all_potentials
+            self._target_indices = self._lib.modified_helmholtz_global_indices_target_tree
+            self._free_fmm = self._lib.modified_helmholtz_free_evaluator
+        else:
+            self._clear = self._lib.clear
+            self._attach_charges = self._lib.attach_charges_unordered
+            self._evaluate_fmm = self._lib.evaluate
+            self._all_potentials = self._lib.all_potentials
+            self._target_indices = self._lib.global_indices_target_tree
+            self._free_fmm = self._lib.free_fmm_evaluator
+
         self._inverse_target_perm = self._build_inverse_target_permutation()
 
     def __del__(self):
         """Free the KiFMM session."""
         try:
             if getattr(self, "_fmm", None):
-                self._lib.free_fmm_evaluator(self._fmm)
+                self._free_fmm(self._fmm)
                 self._fmm = None
         except Exception:
             pass
@@ -298,7 +347,7 @@ class KifmmInterface(object):
 
     def _build_inverse_target_permutation(self):
         """Return permutation from KiFMM target order back to input order."""
-        indices = self._lib.global_indices_target_tree(self._fmm).contents
+        indices = self._target_indices(self._fmm).contents
         perm = _np.ctypeslib.as_array((_ct.c_size_t * indices.len).from_address(indices.data)).copy()
         inverse = _np.zeros_like(perm)
         for index, value in enumerate(perm):
@@ -307,7 +356,7 @@ class KifmmInterface(object):
 
     def _copy_result(self):
         """Copy KiFMM output into a Bempp-compatible array."""
-        potentials = self._lib.all_potentials(self._fmm).contents
+        potentials = self._all_potentials(self._fmm).contents
 
         if self._potential_dtype == _np.float64:
             if potentials.scalar != _SCALAR_TYPE_F64:
@@ -317,7 +366,9 @@ class KifmmInterface(object):
             if potentials.scalar != _SCALAR_TYPE_C64:
                 raise ValueError("Unexpected KiFMM scalar type for Helmholtz evaluation.")
             raw = (
-                _np.ctypeslib.as_array((_ct.c_double * potentials.len).from_address(potentials.data))
+                _np.ctypeslib.as_array(
+                    (_ct.c_double * (2 * potentials.len)).from_address(potentials.data)
+                )
                 .copy()
                 .view(_np.complex128)
             )
@@ -349,13 +400,13 @@ class KifmmInterface(object):
                 )
             else:
                 self._charges = charges
-                self._lib.clear(self._fmm)
-                self._lib.attach_charges_unordered(
+                self._clear(self._fmm)
+                self._attach_charges(
                     self._fmm,
                     _ct.c_void_p(self._charges.ctypes.data),
                     self._charges.size,
                 )
-                self._lib.evaluate(self._fmm)
+                self._evaluate_fmm(self._fmm)
                 result = self._copy_result()
 
             if bempp_cl.api.GLOBAL_PARAMETERS.fmm.debug:

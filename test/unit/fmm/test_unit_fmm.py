@@ -57,6 +57,11 @@ def test_kifmm_interface_accepts_single_precision_requests(monkeypatch):
 
     monkeypatch.setattr(kifmm_module, "_load_kifmm_library", lambda: SimpleNamespace(
         laplace_fft_f64_alloc=lambda *args: fake_pointer,
+        clear=lambda *_args: None,
+        attach_charges_unordered=lambda *_args: None,
+        evaluate=lambda *_args: None,
+        all_potentials=lambda *_args: None,
+        global_indices_target_tree=lambda *_args: None,
         free_fmm_evaluator=lambda *_args: None,
     ))
     monkeypatch.setattr(
@@ -75,6 +80,49 @@ def test_kifmm_interface_accepts_single_precision_requests(monkeypatch):
     assert interface._precision == "single"
     assert interface._source_coordinates.dtype == np.float64
     assert interface._target_coordinates.dtype == np.float64
+
+
+def test_kifmm_interface_accepts_modified_helmholtz(monkeypatch):
+    """Modified Helmholtz should use the dedicated KiFMM constructor."""
+    import ctypes as ct
+    from bempp_cl.api.fmm import kifmm as kifmm_module
+
+    fake_pointer = ct.pointer(kifmm_module._ModifiedHelmholtzEvaluator())
+    called = {}
+
+    def allocate(*args):
+        called["omega"] = args[4].value
+        return fake_pointer
+
+    monkeypatch.setattr(
+        kifmm_module,
+        "_load_kifmm_library",
+        lambda: SimpleNamespace(
+            modified_helmholtz_fft_f64_alloc=allocate,
+            modified_helmholtz_clear=lambda *_args: None,
+            modified_helmholtz_attach_charges_unordered=lambda *_args: None,
+            modified_helmholtz_evaluate=lambda *_args: None,
+            modified_helmholtz_all_potentials=lambda *_args: None,
+            modified_helmholtz_global_indices_target_tree=lambda *_args: None,
+            modified_helmholtz_free_evaluator=lambda *_args: None,
+        ),
+    )
+    monkeypatch.setattr(
+        kifmm_module.KifmmInterface,
+        "_build_inverse_target_permutation",
+        lambda self: np.arange(self.number_of_target_points),
+    )
+
+    interface = kifmm_module.KifmmInterface(
+        np.array([[0.0, 0.0, 0.0]]),
+        np.array([[1.0, 0.0, 0.0]]),
+        "modified_helmholtz",
+        wavenumber=2.5,
+    )
+
+    assert called["omega"] == 2.5
+    assert interface._charge_dtype == np.complex128
+    assert interface._potential_dtype == np.complex128
 
 
 def test_create_assembler_uses_parameter_backend(monkeypatch):
