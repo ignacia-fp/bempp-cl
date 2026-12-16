@@ -166,6 +166,31 @@ _P3_MULTI_INDICES = _np.array(
 )
 
 
+@_numba.njit(inline="always")
+def _lagrange_factor_value(lambda_value, degree, count):
+    """Evaluate one barycentric Lagrange factor."""
+    value = 1.0
+    denominator = 1.0
+    for offset in range(count):
+        value *= degree * lambda_value - offset
+        denominator *= offset + 1.0
+    return value / denominator
+
+
+@_numba.njit(inline="always")
+def _lagrange_factor_value_and_derivative(lambda_value, degree, count):
+    """Evaluate one barycentric Lagrange factor and its derivative."""
+    value = 1.0
+    derivative = 0.0
+    denominator = 1.0
+    for offset in range(count):
+        factor = degree * lambda_value - offset
+        derivative = derivative * factor + degree * value
+        value *= factor
+        denominator *= offset + 1.0
+    return value / denominator, derivative / denominator
+
+
 @_numba.njit
 def _p3_disc_shapeset_evaluate(local_coordinates):
     """Evaluate the nodal cubic Lagrange shapeset on a triangle."""
@@ -173,19 +198,15 @@ def _p3_disc_shapeset_evaluate(local_coordinates):
     values = _np.empty((1, 10, npoints), dtype=local_coordinates.dtype)
 
     for point_index in range(npoints):
-        lambdas = _np.empty(3, dtype=local_coordinates.dtype)
-        lambdas[0] = 1.0 - local_coordinates[0, point_index] - local_coordinates[1, point_index]
-        lambdas[1] = local_coordinates[0, point_index]
-        lambdas[2] = local_coordinates[1, point_index]
+        lambda0 = 1.0 - local_coordinates[0, point_index] - local_coordinates[1, point_index]
+        lambda1 = local_coordinates[0, point_index]
+        lambda2 = local_coordinates[1, point_index]
 
         for basis_index in range(10):
-            value = 1.0
-            denominator = 1.0
-            for coordinate in range(3):
-                for offset in range(_P3_MULTI_INDICES[basis_index, coordinate]):
-                    value *= 3.0 * lambdas[coordinate] - offset
-                    denominator *= offset + 1.0
-            values[0, basis_index, point_index] = value / denominator
+            value0 = _lagrange_factor_value(lambda0, 3, _P3_MULTI_INDICES[basis_index, 0])
+            value1 = _lagrange_factor_value(lambda1, 3, _P3_MULTI_INDICES[basis_index, 1])
+            value2 = _lagrange_factor_value(lambda2, 3, _P3_MULTI_INDICES[basis_index, 2])
+            values[0, basis_index, point_index] = value0 * value1 * value2
 
     return values
 
@@ -197,40 +218,27 @@ def _p3_disc_shapeset_gradient(local_coordinates):
     gradients = _np.zeros((1, 2, 10, npoints), dtype=local_coordinates.dtype)
 
     for point_index in range(npoints):
-        lambdas = _np.empty(3, dtype=local_coordinates.dtype)
-        lambdas[0] = 1.0 - local_coordinates[0, point_index] - local_coordinates[1, point_index]
-        lambdas[1] = local_coordinates[0, point_index]
-        lambdas[2] = local_coordinates[1, point_index]
+        lambda0 = 1.0 - local_coordinates[0, point_index] - local_coordinates[1, point_index]
+        lambda1 = local_coordinates[0, point_index]
+        lambda2 = local_coordinates[1, point_index]
 
         for basis_index in range(10):
-            factors = _np.empty(9, dtype=local_coordinates.dtype)
-            dx = _np.empty(9, dtype=local_coordinates.dtype)
-            dy = _np.empty(9, dtype=local_coordinates.dtype)
-            factor_count = 0
-            denominator = 1.0
+            value0, derivative0 = _lagrange_factor_value_and_derivative(
+                lambda0, 3, _P3_MULTI_INDICES[basis_index, 0]
+            )
+            value1, derivative1 = _lagrange_factor_value_and_derivative(
+                lambda1, 3, _P3_MULTI_INDICES[basis_index, 1]
+            )
+            value2, derivative2 = _lagrange_factor_value_and_derivative(
+                lambda2, 3, _P3_MULTI_INDICES[basis_index, 2]
+            )
 
-            for coordinate in range(3):
-                for offset in range(_P3_MULTI_INDICES[basis_index, coordinate]):
-                    factors[factor_count] = 3.0 * lambdas[coordinate] - offset
-                    if coordinate == 0:
-                        dx[factor_count] = -3.0
-                        dy[factor_count] = -3.0
-                    elif coordinate == 1:
-                        dx[factor_count] = 3.0
-                        dy[factor_count] = 0.0
-                    else:
-                        dx[factor_count] = 0.0
-                        dy[factor_count] = 3.0
-                    denominator *= offset + 1.0
-                    factor_count += 1
-
-            for factor_index in range(factor_count):
-                product = 1.0
-                for other_index in range(factor_count):
-                    if other_index != factor_index:
-                        product *= factors[other_index]
-                gradients[0, 0, basis_index, point_index] += dx[factor_index] * product / denominator
-                gradients[0, 1, basis_index, point_index] += dy[factor_index] * product / denominator
+            gradients[0, 0, basis_index, point_index] = (
+                -derivative0 * value1 * value2 + value0 * derivative1 * value2
+            )
+            gradients[0, 1, basis_index, point_index] = (
+                -derivative0 * value1 * value2 + value0 * value1 * derivative2
+            )
 
     return gradients
 
@@ -266,19 +274,15 @@ def _p4_disc_shapeset_evaluate(local_coordinates):
     values = _np.empty((1, 15, npoints), dtype=local_coordinates.dtype)
 
     for point_index in range(npoints):
-        lambdas = _np.empty(3, dtype=local_coordinates.dtype)
-        lambdas[0] = 1.0 - local_coordinates[0, point_index] - local_coordinates[1, point_index]
-        lambdas[1] = local_coordinates[0, point_index]
-        lambdas[2] = local_coordinates[1, point_index]
+        lambda0 = 1.0 - local_coordinates[0, point_index] - local_coordinates[1, point_index]
+        lambda1 = local_coordinates[0, point_index]
+        lambda2 = local_coordinates[1, point_index]
 
         for basis_index in range(15):
-            value = 1.0
-            denominator = 1.0
-            for coordinate in range(3):
-                for offset in range(_P4_MULTI_INDICES[basis_index, coordinate]):
-                    value *= 4.0 * lambdas[coordinate] - offset
-                    denominator *= offset + 1.0
-            values[0, basis_index, point_index] = value / denominator
+            value0 = _lagrange_factor_value(lambda0, 4, _P4_MULTI_INDICES[basis_index, 0])
+            value1 = _lagrange_factor_value(lambda1, 4, _P4_MULTI_INDICES[basis_index, 1])
+            value2 = _lagrange_factor_value(lambda2, 4, _P4_MULTI_INDICES[basis_index, 2])
+            values[0, basis_index, point_index] = value0 * value1 * value2
 
     return values
 
@@ -290,40 +294,27 @@ def _p4_disc_shapeset_gradient(local_coordinates):
     gradients = _np.zeros((1, 2, 15, npoints), dtype=local_coordinates.dtype)
 
     for point_index in range(npoints):
-        lambdas = _np.empty(3, dtype=local_coordinates.dtype)
-        lambdas[0] = 1.0 - local_coordinates[0, point_index] - local_coordinates[1, point_index]
-        lambdas[1] = local_coordinates[0, point_index]
-        lambdas[2] = local_coordinates[1, point_index]
+        lambda0 = 1.0 - local_coordinates[0, point_index] - local_coordinates[1, point_index]
+        lambda1 = local_coordinates[0, point_index]
+        lambda2 = local_coordinates[1, point_index]
 
         for basis_index in range(15):
-            factors = _np.empty(12, dtype=local_coordinates.dtype)
-            dx = _np.empty(12, dtype=local_coordinates.dtype)
-            dy = _np.empty(12, dtype=local_coordinates.dtype)
-            factor_count = 0
-            denominator = 1.0
+            value0, derivative0 = _lagrange_factor_value_and_derivative(
+                lambda0, 4, _P4_MULTI_INDICES[basis_index, 0]
+            )
+            value1, derivative1 = _lagrange_factor_value_and_derivative(
+                lambda1, 4, _P4_MULTI_INDICES[basis_index, 1]
+            )
+            value2, derivative2 = _lagrange_factor_value_and_derivative(
+                lambda2, 4, _P4_MULTI_INDICES[basis_index, 2]
+            )
 
-            for coordinate in range(3):
-                for offset in range(_P4_MULTI_INDICES[basis_index, coordinate]):
-                    factors[factor_count] = 4.0 * lambdas[coordinate] - offset
-                    if coordinate == 0:
-                        dx[factor_count] = -4.0
-                        dy[factor_count] = -4.0
-                    elif coordinate == 1:
-                        dx[factor_count] = 4.0
-                        dy[factor_count] = 0.0
-                    else:
-                        dx[factor_count] = 0.0
-                        dy[factor_count] = 4.0
-                    denominator *= offset + 1.0
-                    factor_count += 1
-
-            for factor_index in range(factor_count):
-                product = 1.0
-                for other_index in range(factor_count):
-                    if other_index != factor_index:
-                        product *= factors[other_index]
-                gradients[0, 0, basis_index, point_index] += dx[factor_index] * product / denominator
-                gradients[0, 1, basis_index, point_index] += dy[factor_index] * product / denominator
+            gradients[0, 0, basis_index, point_index] = (
+                -derivative0 * value1 * value2 + value0 * derivative1 * value2
+            )
+            gradients[0, 1, basis_index, point_index] = (
+                -derivative0 * value1 * value2 + value0 * value1 * derivative2
+            )
 
     return gradients
 
