@@ -418,7 +418,18 @@ class KifmmInterface(object):
                 )
 
             if apply_singular_correction and self._singular_correction is not None:
-                result -= (self._singular_correction @ charges).reshape([-1, 4])
+                # Modified Helmholtz uses a complex KiFMM kernel internally even
+                # though Bempp's local correction operator is real. Apply that
+                # real operator separately to the real and imaginary parts.
+                if self._mode == "modified_helmholtz" and _np.iscomplexobj(charges):
+                    correction = self._singular_correction @ _np.real(charges)
+                    correction = correction + 1j * (self._singular_correction @ _np.imag(charges))
+                else:
+                    correction = self._singular_correction @ charges
+                result -= correction.reshape([-1, 4])
+
+            if self._mode == "modified_helmholtz" and not _np.iscomplexobj(vec):
+                result = _np.real(result)
 
             return result
 

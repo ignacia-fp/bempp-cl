@@ -181,11 +181,13 @@ def test_fmm_assembler_passes_explicit_backend_to_interface(monkeypatch):
         grid=SimpleNamespace(id="domain-grid"),
         global_dof_count=2,
         is_barycentric=False,
+        order=0,
     )
     dual_to_range = SimpleNamespace(
         grid=SimpleNamespace(id="dual-grid"),
         global_dof_count=3,
         is_barycentric=False,
+        order=0,
     )
 
     assembler = fmm_module.FmmAssembler(domain, dual_to_range, DefaultParameters(), backend="kifmm")
@@ -231,11 +233,13 @@ def test_fmm_assembler_result_dtype_follows_descriptor(monkeypatch, precision, i
         grid=SimpleNamespace(id="domain-grid"),
         global_dof_count=2,
         is_barycentric=False,
+        order=0,
     )
     dual_to_range = SimpleNamespace(
         grid=SimpleNamespace(id="dual-grid"),
         global_dof_count=3,
         is_barycentric=False,
+        order=0,
     )
 
     assembler = fmm_module.FmmAssembler(domain, dual_to_range, DefaultParameters(), backend="kifmm")
@@ -329,11 +333,13 @@ def test_fmm_assembler_scalar_transpose_matvec_swaps_spaces(monkeypatch):
         grid=SimpleNamespace(id="domain-grid"),
         global_dof_count=2,
         is_barycentric=False,
+        order=0,
     )
     dual_to_range = SimpleNamespace(
         grid=SimpleNamespace(id="dual-grid"),
         global_dof_count=3,
         is_barycentric=False,
+        order=0,
     )
 
     operator = fmm_module.FmmAssembler(domain, dual_to_range, DefaultParameters(), backend="kifmm").assemble(
@@ -391,11 +397,13 @@ def test_fmm_assembler_complex_transpose_matvec_uses_transpose_descriptor(monkey
         grid=SimpleNamespace(id="domain-grid"),
         global_dof_count=2,
         is_barycentric=False,
+        order=0,
     )
     dual_to_range = SimpleNamespace(
         grid=SimpleNamespace(id="dual-grid"),
         global_dof_count=3,
         is_barycentric=False,
+        order=0,
     )
 
     operator = fmm_module.FmmAssembler(domain, dual_to_range, DefaultParameters(), backend="kifmm").assemble(
@@ -461,11 +469,13 @@ def test_fmm_assembler_maxwell_transpose_matvec_reuses_operator_family(monkeypat
         grid=SimpleNamespace(id="domain-grid"),
         global_dof_count=2,
         is_barycentric=False,
+        order=0,
     )
     dual_to_range = SimpleNamespace(
         grid=SimpleNamespace(id="dual-grid"),
         global_dof_count=3,
         is_barycentric=False,
+        order=0,
     )
 
     operator = fmm_module.FmmAssembler(domain, dual_to_range, DefaultParameters(), backend="kifmm").assemble(

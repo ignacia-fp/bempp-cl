@@ -196,23 +196,27 @@ def get_space_map_to_points(space, quadrature_order, return_transpose=False):
 def create_evaluator(operator_descriptor, fmm_interface, domain, dual_to_range, parameters):
     """Return an Fmm evaluator for the requested kernel."""
     if operator_descriptor.assembly_type == "default_scalar":
-        return make_default_scalar(operator_descriptor, fmm_interface, domain, dual_to_range)
+        return make_default_scalar(operator_descriptor, fmm_interface, domain, dual_to_range, parameters)
     if operator_descriptor.assembly_type.split("_")[-1] == "hypersingular":
-        return make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_to_range)
+        return make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_to_range, parameters)
     if operator_descriptor.assembly_type == "maxwell_electric_field":
-        return make_maxwell_electric_field_boundary(operator_descriptor, fmm_interface, domain, dual_to_range)
+        return make_maxwell_electric_field_boundary(
+            operator_descriptor, fmm_interface, domain, dual_to_range, parameters
+        )
     if operator_descriptor.assembly_type == "maxwell_magnetic_field":
-        return make_maxwell_magnetic_field_boundary(operator_descriptor, fmm_interface, domain, dual_to_range)
+        return make_maxwell_magnetic_field_boundary(
+            operator_descriptor, fmm_interface, domain, dual_to_range, parameters
+        )
 
 
 def create_potential_evaluator(operator_descriptor, fmm_interface, space, parameters):
     """Select an Fmm Potential Evaluator."""
     if operator_descriptor.assembly_type == "default_scalar":
-        return make_default_scalar_potential(operator_descriptor, fmm_interface, space)
+        return make_default_scalar_potential(operator_descriptor, fmm_interface, space, parameters)
     elif operator_descriptor.assembly_type == "maxwell_electric_field":
-        return make_maxwell_electric_field_potential(operator_descriptor, fmm_interface, space)
+        return make_maxwell_electric_field_potential(operator_descriptor, fmm_interface, space, parameters)
     elif operator_descriptor.assembly_type == "maxwell_magnetic_field":
-        return make_maxwell_magnetic_field_potential(operator_descriptor, fmm_interface, space)
+        return make_maxwell_magnetic_field_potential(operator_descriptor, fmm_interface, space, parameters)
     else:
         raise ValueError("Unknown descriptor.")
 
@@ -384,17 +388,18 @@ class FmmAssembler(_assembler.AssemblerBase):
             return result.reshape([-1, 1])
 
 
-def make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_to_range):
+def make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_to_range, parameters):
     """Create an evaluator for scalar hypersingular operators."""
     import bempp_cl.api
     from bempp_cl.api.integration.triangle_gauss import get_number_of_quad_points
 
-    npoints = get_number_of_quad_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
+    order = parameters.quadrature.regular
+    npoints = get_number_of_quad_points(order)
 
-    source_map = get_space_map_to_points(domain, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
+    source_map = get_space_map_to_points(domain, order)
     target_map = get_space_map_to_points(
         dual_to_range,
-        bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular,
+        order,
         return_transpose=True,
     )
 
@@ -403,16 +408,12 @@ def make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_t
     source_normals = get_normals(domain, npoints)
     target_normals = get_normals(dual_to_range, npoints)
 
-    source_curls, source_curls_trans = compute_surface_curl_transformation(
-        domain, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
-    )
+    source_curls, source_curls_trans = compute_surface_curl_transformation(domain, order)
 
     if dual_to_range == domain:
         target_curls, target_curls_trans = source_curls, source_curls_trans
     else:
-        target_curls, target_curls_trans = compute_surface_curl_transformation(
-            dual_to_range, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
-        )
+        target_curls, target_curls_trans = compute_surface_curl_transformation(dual_to_range, order)
 
     def evaluate_laplace_hypersingular(x):
         """Evaluate the Laplace hypersingular kernel."""
@@ -470,17 +471,18 @@ def make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_t
         return evaluate_modified_helmholtz_hypersingular
 
 
-def make_default_scalar(operator_descriptor, fmm_interface, domain, dual_to_range):
+def make_default_scalar(operator_descriptor, fmm_interface, domain, dual_to_range, parameters):
     """Create an evaluator for scalar operators."""
     import bempp_cl.api
     from bempp_cl.api.integration.triangle_gauss import get_number_of_quad_points
 
-    npoints = get_number_of_quad_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
+    order = parameters.quadrature.regular
+    npoints = get_number_of_quad_points(order)
 
-    source_map = get_space_map_to_points(domain, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
+    source_map = get_space_map_to_points(domain, order)
     target_map = get_space_map_to_points(
         dual_to_range,
-        bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular,
+        order,
         return_transpose=True,
     )
 
@@ -901,13 +903,14 @@ def compute_rwg_div_transform_impl(
     return (data, iind, jind)
 
 
-def make_default_scalar_potential(operator_descriptor, fmm_interface, space):
+def make_default_scalar_potential(operator_descriptor, fmm_interface, space, parameters):
     """Make a scalar potential operator."""
     import bempp_cl.api
     from bempp_cl.api.integration.triangle_gauss import get_number_of_quad_points
 
-    npoints = get_number_of_quad_points(bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
-    source_map = get_space_map_to_points(space, bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular)
+    order = parameters.quadrature.regular
+    npoints = get_number_of_quad_points(order)
+    source_map = get_space_map_to_points(space, order)
     source_normals = get_normals(space, npoints)
 
     def evaluate_single_layer(x):
@@ -930,14 +933,14 @@ def make_default_scalar_potential(operator_descriptor, fmm_interface, space):
         return evaluate_double_layer
 
 
-def make_maxwell_electric_field_boundary(operator_descriptor, fmm_interface, domain, dual_to_range):
+def make_maxwell_electric_field_boundary(operator_descriptor, fmm_interface, domain, dual_to_range, parameters):
     """Make a Maxwell electric field boundary operator."""
     import bempp_cl.api
 
     # from bempp_cl.api.integration.triangle_gauss import get_number_of_quad_points
 
     wavenumber = operator_descriptor.options[0] + 1j * operator_descriptor.options[1]
-    order = bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
+    order = parameters.quadrature.regular
     domain_rwg_map, dual_rwg_map = compute_rwg_basis_transform(domain, order)
     domain_div_map, dual_div_map = compute_rwg_div_transform(domain, order)
     if domain != dual_to_range:
@@ -959,14 +962,14 @@ def make_maxwell_electric_field_boundary(operator_descriptor, fmm_interface, dom
     return evaluate
 
 
-def make_maxwell_magnetic_field_boundary(operator_descriptor, fmm_interface, domain, dual_to_range):
+def make_maxwell_magnetic_field_boundary(operator_descriptor, fmm_interface, domain, dual_to_range, parameters):
     """Make a Maxwell magnetic field boundary operator."""
     import bempp_cl.api
 
     # from bempp_cl.api.integration.triangle_gauss import get_number_of_quad_points
 
     # wavenumber = operator_descriptor.options[0]
-    order = bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
+    order = parameters.quadrature.regular
     domain_rwg_map, dual_rwg_map = compute_rwg_basis_transform(domain, order)
     domain_div_map, dual_div_map = compute_rwg_div_transform(domain, order)
     if domain != dual_to_range:
@@ -996,14 +999,14 @@ def make_maxwell_magnetic_field_boundary(operator_descriptor, fmm_interface, dom
     return evaluate
 
 
-def make_maxwell_electric_field_potential(operator_descriptor, fmm_interface, space):
+def make_maxwell_electric_field_potential(operator_descriptor, fmm_interface, space, parameters):
     """Make a Maxwell electric field potential operator."""
     import bempp_cl.api
 
     # from bempp_cl.api.integration.triangle_gauss import get_number_of_quad_points
 
     wavenumber = operator_descriptor.options[0] + 1j * operator_descriptor.options[1]
-    order = bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
+    order = parameters.quadrature.regular
     rwg_map, rwg_map_trans = compute_rwg_basis_transform(space, order)
     div_map, div_map_trans = compute_rwg_div_transform(space, order)
 
@@ -1027,14 +1030,14 @@ def make_maxwell_electric_field_potential(operator_descriptor, fmm_interface, sp
     return evaluate
 
 
-def make_maxwell_magnetic_field_potential(operator_descriptor, fmm_interface, space):
+def make_maxwell_magnetic_field_potential(operator_descriptor, fmm_interface, space, parameters):
     """Make a Maxwell magnetic field potential operator."""
     import bempp_cl.api
 
     # from bempp_cl.api.integration.triangle_gauss import get_number_of_quad_points
 
     # wavenumber = operator_descriptor.options[0]
-    order = bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
+    order = parameters.quadrature.regular
     rwg_map, rwg_map_trans = compute_rwg_basis_transform(space, order)
     div_map, div_map_trans = compute_rwg_div_transform(space, order)
 
