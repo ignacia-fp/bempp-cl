@@ -48,6 +48,7 @@ class SingularAssembler(_assembler.AssemblerBase):
             self.parameters,
             operator_descriptor,
             device_interface,
+            target_slice=kwargs.get("target_slice"),
         )
         global_rows = test_local2global[rows]
         global_cols = trial_local2global[cols]
@@ -74,7 +75,9 @@ class SingularAssembler(_assembler.AssemblerBase):
         return SparseDiscreteBoundaryOperator(mat)
 
 
-def assemble_singular_part(domain, dual_to_range, parameters, operator_descriptor, device_interface):
+def assemble_singular_part(
+    domain, dual_to_range, parameters, operator_descriptor, device_interface, target_slice=None
+):
     """Actually assemble the Numba kernel."""
     from bempp_cl.api.utils.helpers import get_type
     from bempp_cl.core.dispatcher import singular_assembler_dispatcher
@@ -87,7 +90,11 @@ def assemble_singular_part(domain, dual_to_range, parameters, operator_descripto
     grid = domain.grid
     order = parameters.quadrature.singular
 
-    rule = _SingularQuadratureRuleInterfaceGalerkin(grid, order, dual_to_range.support, domain.support)
+    test_support = dual_to_range.support
+    if target_slice is not None:
+        test_support = _np.zeros_like(test_support)
+        test_support[target_slice] = dual_to_range.support[target_slice]
+    rule = _SingularQuadratureRuleInterfaceGalerkin(grid, order, test_support, domain.support)
 
     number_of_test_shape_functions = dual_to_range.number_of_shape_functions
     number_of_trial_shape_functions = domain.number_of_shape_functions
