@@ -252,6 +252,8 @@ def numba_evaluate_local_interactions(
     kernel_parameters,
     dtype,
     result_type,
+    target_start=0,
+    target_stop=-1,
 ):
     """Get the local interaction matrix on the grid."""
     nelements = grid_data.elements.shape[1]
@@ -259,9 +261,12 @@ def numba_evaluate_local_interactions(
     neighbor_indices = grid_data.element_neighbor_indices
     neighbor_indexptr = grid_data.element_neighbor_indexptr
 
-    result = _np.zeros(4 * npoints * nelements, dtype=result_type)
+    if target_stop < 0:
+        target_stop = nelements
+    result = _np.zeros(4 * npoints * (target_stop - target_start), dtype=result_type)
 
-    for target_element in _numba.prange(nelements):
+    for offset in _numba.prange(target_stop - target_start):
+        target_element = target_start + offset
         nneighbors = neighbor_indexptr[1 + target_element] - neighbor_indexptr[target_element]
         source_elements = _np.sort(
             neighbor_indices[neighbor_indexptr[target_element] : neighbor_indexptr[1 + target_element]]
@@ -287,7 +292,7 @@ def numba_evaluate_local_interactions(
                 for source_element_index in range(nneighbors):
                     source_element = source_elements[source_element_index]
                     for source_point_index in range(npoints):
-                        result[4 * npoints * target_element + 4 * target_point_index + i] += (
+                        result[4 * npoints * offset + 4 * target_point_index + i] += (
                             interactions[
                                 4 * target_point_index * nneighbors * npoints
                                 + 4 * source_element_index * npoints
