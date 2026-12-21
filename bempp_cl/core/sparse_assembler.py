@@ -31,6 +31,14 @@ class SparseAssembler(_assembler.AssemblerBase):
         if domain.grid != dual_to_range.grid:
             raise ValueError("For sparse operators the domain and dual_to_range grids must be identical.")
 
+        from bempp_cl.api.space.space import _numba_evaluate
+        if (operator_descriptor.identifier == "l2_identity"
+                and domain.codomain_dimension == dual_to_range.codomain_dimension == 1
+                and domain.numba_evaluate is _numba_evaluate
+                and dual_to_range.numba_evaluate is _numba_evaluate):
+            mat = _scalar_mass(domain, dual_to_range, self.parameters, operator_descriptor.precision)
+            return SparseDiscreteBoundaryOperator(mat)
+
         trial_local2global = domain.local2global.ravel()
         test_local2global = dual_to_range.local2global.ravel()
         trial_multipliers = domain.local_multipliers.ravel()
@@ -165,3 +173,49 @@ def assemble_sparse(
     )
 
     return i_ind, j_ind, result
+
+def _scalar_mass(trial, test, parameters, precision):
+    """Affine scalar mass via one quadrature Gram matrix, including mixed orders."""
+    from bempp_cl.api.integration.triangle_gauss import rule
+    from bempp_cl.api.utils.helpers import get_type
+    from scipy.sparse import coo_matrix, csr_matrix
+
+    pts, weights = rule(parameters.quadrature.regular)
+    left = test.shapeset.evaluate(pts)[0]
+    right = left if test.shapeset.identifier == trial.shapeset.identifier else trial.shapeset.evaluate(pts)[0]
+    gram = (left * weights) @ right.T
+    nt, ns = gram.shape
+    shape = (test.grid_dof_count, trial.grid_dof_count)
+    dtype = get_type(precision).real
+    out = _np.float64 if parameters.assembly.always_promote_to_double else dtype
+    if (trial is test and ns == nt == 1 and trial.is_localised
+            and not trial.requires_dof_transformation and trial.number_of_support_elements == shape[0]):
+        # A localised DP0 space has one unit basis function per supported cell.
+        jac = trial.grid.integration_elements
+        if len(jac) != shape[0]:
+            jac = jac[trial.support]
+        data = (jac * gram[0, 0]).astype(dtype, copy=False).astype(out, copy=False)
+        index_dtype = _np.int32 if shape[0] < 2**31 else _np.int64
+        return csr_matrix((data, _np.arange(shape[0], dtype=index_dtype),
+                           _np.arange(shape[0]+1, dtype=index_dtype)), shape=shape)
+    ids = _np.flatnonzero(test.support & trial.support)
+    # Limit temporary COO storage when high-order bases have many products.
+    width = max(1, 2**21 // (nt * ns))
+    mat = None
+    for i in range(0, len(ids), width):
+        e = ids[i:i+width]
+        dims = (len(e), nt, ns)
+        rows = _np.broadcast_to(test.local2global[e, :, None], dims).ravel()
+        cols = _np.broadcast_to(trial.local2global[e, None, :], dims).ravel()
+        values = (trial.grid.integration_elements[e, None, None] * gram).astype(dtype, copy=False)
+        values *= trial.local_multipliers[e, None, :]
+        values *= test.local_multipliers[e, :, None]
+        part = coo_matrix((values.ravel().astype(out, copy=False), (rows, cols)), shape=shape).tocsr()
+        mat = part if mat is None else mat + part
+    if mat is None:
+        mat = csr_matrix(shape, dtype=out)
+    if trial.requires_dof_transformation:
+        mat = mat @ trial.dof_transformation
+    if test.requires_dof_transformation:
+        mat = test.dof_transformation.T @ mat
+    return mat

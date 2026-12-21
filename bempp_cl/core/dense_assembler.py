@@ -44,10 +44,10 @@ class DenseAssembler(_assembler.AssemblerBase):
             mat = promote_to_double_precision(mat)
 
         if domain.requires_dof_transformation:
-            mat = mat @ domain.dof_transformation.toarray()
+            mat = (domain.dof_transformation.T @ mat.T).T
 
         if dual_to_range.requires_dof_transformation:
-            mat = dual_to_range.dof_transformation.T.toarray() @ mat
+            mat = dual_to_range.dof_transformation.T @ mat
 
         return DenseDiscreteBoundaryOperator(mat)
 

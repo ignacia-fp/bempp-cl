@@ -35,6 +35,28 @@ def singular_assembler(
     is_hypersingular = operator_descriptor.assembly_type.endswith("hypersingular")
 
     if is_hypersingular:
+        from bempp_cl.api.space import scalar_spaces as scalar
+        from bempp_cl.core.numba_kernels import scalar_affine_hypersingular
+
+        # Custom surface-gradient callbacks keep the general implementation.
+        affine = (scalar._numba_p1_surface_gradient, scalar._numba_p2_surface_gradient,
+                  scalar._numba_p3_surface_gradient, scalar._numba_p4_surface_gradient)
+        if domain.numba_surface_gradient in affine and dual_to_range.numba_surface_gradient in affine:
+            if operator_descriptor.assembly_type == "helmholtz_hypersingular":
+                mass_factor = -complex(*kernel_options_array)**2
+            elif operator_descriptor.assembly_type == "modified_helmholtz_hypersingular":
+                mass_factor = kernel_options_array[0]**2
+            else:
+                mass_factor = 0.0
+            return scalar_affine_hypersingular(
+                grid.data(precision), test_points, trial_points, quad_weights,
+                test_elements, trial_elements, test_offsets, trial_offsets, weights_offsets,
+                number_of_quad_points, dual_to_range.normal_multipliers, domain.normal_multipliers,
+                dual_to_range.shapeset.evaluate(test_points)[0], domain.shapeset.evaluate(trial_points)[0],
+                dual_to_range.shapeset.gradient(test_points)[0], domain.shapeset.gradient(trial_points)[0],
+                numba_kernel_function, kernel_options_array, mass_factor, result,
+            )
+
         numba_assembly_function(
             grid.data(precision),
             test_points,

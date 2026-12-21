@@ -3,6 +3,7 @@
 import ctypes as _ct
 from ctypes.util import find_library as _find_library
 import os as _os
+from threading import Lock as _Lock
 from pathlib import Path as _Path
 
 import numpy as _np
@@ -155,6 +156,47 @@ def _configure_library(lib):
     lib.modified_helmholtz_free_evaluator.argtypes = [_ct.POINTER(_ModifiedHelmholtzEvaluator)]
     lib.modified_helmholtz_free_evaluator.restype = None
 
+    # Optional extensions. Older KiFMM builds use the original four-column API.
+    for name, handle in (
+        ("kifmm_fft_apply_into", _FmmEvaluator),
+        ("kifmm_modified_helmholtz_fft_apply_into", _ModifiedHelmholtzEvaluator),
+    ):
+        apply = getattr(lib, name, None)
+        if apply is not None:
+            apply.argtypes = [
+                _ct.POINTER(handle), _ct.c_void_p, _ct.c_size_t, _ct.c_bool, _ct.c_void_p, _ct.c_size_t
+            ]
+            apply.restype = _ct.c_bool
+
+    for name, handle in (
+        ("kifmm_fft_batch_into", _FmmEvaluator),
+        ("kifmm_modified_helmholtz_fft_batch_into", _ModifiedHelmholtzEvaluator),
+    ):
+        batch = getattr(lib, name, None)
+        if batch is not None:
+            batch.argtypes = [
+                _ct.POINTER(handle), _ct.c_void_p, _ct.c_size_t, _ct.c_size_t, _ct.c_void_p, _ct.c_size_t
+            ]
+            batch.restype = _ct.c_bool
+
+    if hasattr(lib, "kifmm_fft_apply_f32_into"):
+        for mode in ("laplace", "helmholtz", "modified_helmholtz"):
+            alloc = getattr(lib, mode + "_fft_f32_alloc")
+            args = list(getattr(lib, mode + "_fft_f64_alloc").argtypes)
+            if mode != "laplace":
+                args[4] = _ct.c_float
+            alloc.argtypes = args
+            alloc.restype = _ct.c_void_p if mode == "modified_helmholtz" else _ct.POINTER(_FmmEvaluator)
+        lib.modified_helmholtz_free_evaluator_f32.argtypes = [_ct.c_void_p]
+        lib.modified_helmholtz_free_evaluator_f32.restype = None
+        for prefix in ("kifmm_fft_", "kifmm_modified_helmholtz_fft_"):
+            for op in ("apply", "batch"):
+                fn = getattr(lib, prefix + op + "_f32_into")
+                args = list(getattr(lib, prefix + op + "_into").argtypes)
+                if "modified" in prefix:
+                    args[0] = _ct.c_void_p
+                fn.argtypes, fn.restype = args, _ct.c_bool
+
     lib.evaluate.argtypes = [_ct.POINTER(_FmmEvaluator)]
     lib.evaluate.restype = _ct.c_void_p
 
@@ -234,19 +276,27 @@ class KifmmInterface(object):
         ncrit=400,
         precision="double",
         singular_correction=None,
+        prune_empty=False,
+        native_precision="double",
+        values_only=False,
     ):
         """Instantiate a KiFMM session."""
         import bempp_cl.api
 
         if precision not in ("single", "double"):
             raise ValueError("KiFMM interface expects precision to be 'single' or 'double'.")
-        if precision == "single":
+        if native_precision not in ("single", "double"):
+            raise ValueError("Invalid native KiFMM precision.")
+        self.native_precision = native_precision
+        self._values_only = bool(values_only)
+        if precision == "single" and native_precision == "double":
             bempp_cl.api.log(
                 "KiFMM evaluates internally in double precision and casts results back to single precision.",
                 level="debug",
             )
 
         self._lib = _load_kifmm_library()
+        self._apply_lock = _Lock()
         self._singular_correction = singular_correction
         self._source_points = _np.asarray(source_points)
         self._target_points = _np.asarray(target_points)
@@ -254,7 +304,10 @@ class KifmmInterface(object):
         self._precision = precision
 
         self._source_coordinates = _to_kifmm_coordinates(source_points)
-        self._target_coordinates = _to_kifmm_coordinates(target_points)
+        if target_points is source_points:
+            self._target_coordinates = self._source_coordinates
+        else:
+            self._target_coordinates = _to_kifmm_coordinates(target_points)
         self._n_source_points = self._source_coordinates.size // 3
         self._n_target_points = self._target_coordinates.size // 3
 
@@ -287,12 +340,38 @@ class KifmmInterface(object):
         self._charges = _np.zeros(self._n_source_points, dtype=self._charge_dtype)
         self._inverse_target_perm = None
 
+        name = "kifmm_modified_helmholtz_fft_apply_into" if mode == "modified_helmholtz" else "kifmm_fft_apply_into"
+        if native_precision == "single":
+            if not hasattr(self._lib, "kifmm_fft_apply_f32_into"):
+                raise RuntimeError("Single precision requires the precision library.")
+            same = self._source_coordinates is self._target_coordinates
+            self._source_coordinates = self._source_coordinates.astype(_np.float32)
+            self._target_coordinates = self._source_coordinates if same else self._target_coordinates.astype(_np.float32)
+            if not (_np.isfinite(self._source_coordinates).all() and _np.isfinite(self._target_coordinates).all()):
+                raise ValueError("Non-finite coordinates after conversion to float32")
+            self._charge_dtype = self._potential_dtype = _np.float32 if mode == "laplace" else _np.complex64
+            self._charges = _np.zeros(self._n_source_points, dtype=self._charge_dtype)
+            alloc = getattr(self._lib, mode + "_fft_f32_alloc")
+            if alloc_extra:
+                alloc_extra = (_ct.c_float(_np.real(wavenumber)),)
+            name = name.replace("_into", "_f32_into")
+        self._apply_into = getattr(self._lib, name, None)
+        self._batch_into = getattr(self._lib, name.replace("_apply_", "_batch_"), None)
+        if prune_empty and self._batch_into is None and target_points is not source_points:
+            # Older libraries index local expansions with the source tree.
+            # Different pruned trees can have incompatible layouts.
+            import warnings
+            warnings.warn("Disabling pruning for distinct clouds on a legacy KiFMM library.", RuntimeWarning)
+            prune_empty = False
+
+        if self._values_only and self._apply_into is None:
+            raise RuntimeError("Value-only storage requires the FFT apply interface.")
         with bempp_cl.api.Timer(message="Initialising KiFMM."):
             self._fmm = alloc(
                 False,
                 self._expansion_order.ctypes.data_as(_ct.POINTER(_ct.c_size_t)),
                 self._expansion_order.size,
-                False,
+                self._values_only,
                 *alloc_extra,
                 _ct.c_void_p(self._source_coordinates.ctypes.data),
                 self._source_coordinates.size,
@@ -300,7 +379,7 @@ class KifmmInterface(object):
                 self._target_coordinates.size,
                 _ct.c_void_p(self._charges.ctypes.data),
                 self._charges.size,
-                False,
+                bool(prune_empty),
                 _ct.c_uint64(ncrit),
                 _ct.c_uint64(0),
                 _ct.c_size_t(32),
@@ -309,7 +388,9 @@ class KifmmInterface(object):
         if not self._fmm:
             raise RuntimeError("KiFMM allocation returned a null pointer.")
 
-        if mode == "modified_helmholtz":
+        if mode == "modified_helmholtz" and native_precision == "single":
+            self._free_fmm = self._lib.modified_helmholtz_free_evaluator_f32
+        elif mode == "modified_helmholtz":
             self._clear = self._lib.modified_helmholtz_clear
             self._attach_charges = self._lib.modified_helmholtz_attach_charges_unordered
             self._evaluate_fmm = self._lib.modified_helmholtz_evaluate
@@ -324,7 +405,14 @@ class KifmmInterface(object):
             self._target_indices = self._lib.global_indices_target_tree
             self._free_fmm = self._lib.free_fmm_evaluator
 
-        self._inverse_target_perm = self._build_inverse_target_permutation()
+        if self._apply_into is None:
+            self._inverse_target_perm = self._build_inverse_target_permutation()
+
+        # Bound the default temporary expansion storage on large meshes.
+        default_batch = 6 if max(self._n_source_points, self._n_target_points) <= 50000 else 1
+        self.batch_size = int(_os.environ.get("BEMPP_KIFMM_BATCH", default_batch))
+        if not 1 <= self.batch_size <= 6:
+            raise ValueError("BEMPP_KIFMM_BATCH must be between 1 and 6.")
 
     def __del__(self):
         """Free the KiFMM session."""
@@ -349,9 +437,8 @@ class KifmmInterface(object):
         """Return permutation from KiFMM target order back to input order."""
         indices = self._target_indices(self._fmm).contents
         perm = _np.ctypeslib.as_array((_ct.c_size_t * indices.len).from_address(indices.data)).copy()
-        inverse = _np.zeros_like(perm)
-        for index, value in enumerate(perm):
-            inverse[value] = index
+        inverse = _np.empty_like(perm)
+        inverse[perm] = _np.arange(perm.size, dtype=perm.dtype)
         return inverse
 
     def _copy_result(self):
@@ -361,21 +448,72 @@ class KifmmInterface(object):
         if self._potential_dtype == _np.float64:
             if potentials.scalar != _SCALAR_TYPE_F64:
                 raise ValueError("Unexpected KiFMM scalar type for Laplace evaluation.")
-            raw = _np.ctypeslib.as_array((_ct.c_double * potentials.len).from_address(potentials.data)).copy()
+            raw = _np.ctypeslib.as_array((_ct.c_double * potentials.len).from_address(potentials.data))
         else:
             if potentials.scalar != _SCALAR_TYPE_C64:
                 raise ValueError("Unexpected KiFMM scalar type for Helmholtz evaluation.")
             raw = (
                 _np.ctypeslib.as_array((_ct.c_double * potentials.len).from_address(potentials.data))
-                .copy()
                 .view(_np.complex128)
             )
 
         result = raw.reshape(1, self.number_of_target_points, 4)[0]
+        # Integer indexing makes an owning copy before the next native call.
+        if self._inverse_target_perm is None:
+            self._inverse_target_perm = self._build_inverse_target_permutation()
         return result[self._inverse_target_perm]
 
     def evaluate(self, vec, apply_singular_correction=True):
-        """Evalute the FMM."""
+        """Evaluate the potential and its three target derivatives."""
+        if self._values_only:
+            raise ValueError("This KiFMM session has no gradient storage.")
+        return self._evaluate(vec, apply_singular_correction, False)
+
+    def evaluate_values(self, vec, apply_singular_correction=True):
+        """Evaluate only the potential, reusing the gradient-capable tree."""
+        import bempp_cl.api
+
+        settings = bempp_cl.api.GLOBAL_PARAMETERS.fmm
+        if self._apply_into is None or settings.dense_evaluation or settings.debug:
+            return self.evaluate(vec, apply_singular_correction)[:, 0]
+        return self._evaluate(vec, apply_singular_correction, True)[:, 0]
+
+    def evaluate_batch(self, vectors, apply_singular_correction=True):
+        """Evaluate a row per density while sharing the tree and kernel evaluations."""
+        import bempp_cl.api
+
+        vectors = _np.asarray(vectors)
+        if vectors.ndim != 2 or vectors.shape[1] != self.number_of_source_points or not len(vectors):
+            raise ValueError("Expected a nonempty matrix with a row per density.")
+        if self._mode == "laplace" and _np.iscomplexobj(vectors):
+            return (self.evaluate_batch(vectors.real, apply_singular_correction)
+                    + 1j * self.evaluate_batch(vectors.imag, apply_singular_correction))
+        settings = bempp_cl.api.GLOBAL_PARAMETERS.fmm
+        if (self._batch_into is None or self.batch_size == 1 or settings.dense_evaluation
+                or settings.debug or len(vectors) == 1):
+            return _np.stack([self.evaluate_values(v, apply_singular_correction) for v in vectors])
+        charges = _np.require(vectors, dtype=self._charge_dtype, requirements=["C", "A"])
+        result = _np.empty((len(vectors), self.number_of_target_points), dtype=self._potential_dtype)
+        for i in range(0, len(vectors), self.batch_size):
+            x = charges[i:i+self.batch_size]
+            y = result[i:i+self.batch_size]
+            if len(x) == 1:
+                y[0] = self.evaluate_values(vectors[i], False)
+                continue
+            with self._apply_lock:
+                if not self._batch_into(self._fmm, x.ctypes.data, x.size, len(x), y.ctypes.data, y.size):
+                    raise RuntimeError("KiFMM rejected the matrix application.")
+        if apply_singular_correction and self._singular_correction is not None:
+            correct = getattr(self._singular_correction, "evaluate_batch", None)
+            if correct is not None:
+                result -= correct(charges)
+            else:
+                for i, row in enumerate(charges):
+                    result[i] -= self._correct_all(vectors[i], row)[:, 0]
+        return result.real if self._mode == "modified_helmholtz" and not _np.iscomplexobj(vectors) else result
+
+    def _evaluate(self, vec, apply_singular_correction, values_only):
+        """Return a target-major array with one or four columns."""
         import bempp_cl.api
         from bempp_cl.api.fmm.helpers import debug_fmm, dense_interaction_evaluator
 
@@ -385,9 +523,10 @@ class KifmmInterface(object):
                 "KiFMM expects a one-dimensional charge vector of length " f"{self.number_of_source_points}."
             )
 
-        charges = _np.asarray(vec, dtype=self._charge_dtype)
+        charges = _np.require(vec, dtype=self._charge_dtype, requirements=["C", "A"])
 
-        with bempp_cl.api.Timer(message="Evaluating KiFMM."):
+        # ctypes releases the GIL. Cached sessions share mutable native buffers.
+        with self._apply_lock, bempp_cl.api.Timer(message="Evaluating KiFMM."):
             if bempp_cl.api.GLOBAL_PARAMETERS.fmm.dense_evaluation:
                 result = dense_interaction_evaluator(
                     self._target_points,
@@ -396,6 +535,12 @@ class KifmmInterface(object):
                     self._mode,
                     self._kernel_parameters,
                 )
+            elif self._apply_into is not None:
+                result = _np.empty((self.number_of_target_points, 1 if values_only else 4), dtype=self._potential_dtype)
+                if not self._apply_into(
+                    self._fmm, charges.ctypes.data, charges.size, values_only, result.ctypes.data, result.size
+                ):
+                    raise RuntimeError("KiFMM rejected the FFT application.")
             else:
                 self._charges = charges
                 self._clear(self._fmm)
@@ -418,31 +563,41 @@ class KifmmInterface(object):
                 )
 
             if apply_singular_correction and self._singular_correction is not None:
-                # Modified Helmholtz uses a complex KiFMM kernel internally even
-                # though Bempp's local correction operator is real. Apply that
-                # real operator separately to the real and imaginary parts.
-                if self._mode == "modified_helmholtz" and _np.iscomplexobj(charges):
-                    correction = self._singular_correction @ _np.real(charges)
-                    correction = correction + 1j * (self._singular_correction @ _np.imag(charges))
+                potential_correction = getattr(self._singular_correction, "evaluate_values", None)
+                if values_only and potential_correction is not None:
+                    # The direct Numba correction accepts complex charges even for a real kernel.
+                    result[:, 0] -= potential_correction(charges)
                 else:
-                    correction = self._singular_correction @ charges
-                result -= correction.reshape([-1, 4])
+                    result -= self._correct_all(vec, charges)[:, :result.shape[1]]
 
             if self._mode == "modified_helmholtz" and not _np.iscomplexobj(vec):
                 result = _np.real(result)
 
             return result
 
+    def _correct_all(self, vec, charges):
+        """Apply a four-component correction, including sparse and OpenCL implementations."""
+        if self._mode == "modified_helmholtz" and _np.iscomplexobj(charges):
+            correction = self._singular_correction @ _np.real(charges)
+            if _np.iscomplexobj(vec):
+                correction = correction + 1j * (self._singular_correction @ _np.imag(charges))
+        else:
+            correction = self._singular_correction @ charges
+        return correction.reshape([-1, 4])
+
     def as_matrix(self):
         """Return matrix representation of the FMM."""
-        ident = _np.identity(self.number_of_source_points, dtype=self._charge_dtype)
-        res = _np.zeros(
-            (self.number_of_target_points, self.number_of_source_points),
-            dtype=self._potential_dtype,
-        )
-
-        for index in range(self.number_of_source_points):
-            res[:, index] = self.evaluate(ident[:, index])[:, 0]
+        # Bound temporary storage independently of the number of columns.
+        width = self.batch_size if self._batch_into is not None else 1
+        n = self.number_of_source_points
+        unit = _np.zeros((width, n), dtype=self._charge_dtype)
+        res = _np.empty((self.number_of_target_points, n), dtype=self._potential_dtype)
+        for first in range(0, n, width):
+            count = min(n-first, width)
+            rows = _np.arange(count)
+            unit[rows, first+rows] = 1
+            res[:, first:first+count] = self.evaluate_batch(unit[:count]).T
+            unit[rows, first+rows] = 0
 
         return res
 
@@ -517,5 +672,7 @@ class KifmmInterface(object):
             expansion_order=parameters.fmm.expansion_order,
             ncrit=parameters.fmm.ncrit,
             precision=precision,
+            native_precision=getattr(parameters.fmm, "kifmm_precision", "double"),
             singular_correction=singular_correction,
+            prune_empty=target_grid == source_grid and getattr(parameters.fmm, "kifmm_prune_empty", False),
         )

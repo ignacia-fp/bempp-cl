@@ -189,7 +189,11 @@ def get_local_interaction_operator(
                 dtype,
                 result_type,
             )
-            return LinearOperator(shape=(rows, cols), matvec=evaluator, dtype=result_type)
+            operator = LinearOperator(shape=(rows, cols), matvec=evaluator, dtype=result_type)
+            if hasattr(evaluator, "evaluate_values"):
+                operator.evaluate_values = evaluator.evaluate_values
+                operator.evaluate_batch = evaluator.evaluate_batch
+            return operator
         elif device_interface == "opencl":
             evaluator = get_local_interaction_evaluator_opencl(
                 grid,
@@ -214,20 +218,148 @@ def get_local_interaction_evaluator_numba(
 
     global_points = precompute_local_interaction_global_points(grid_data, local_points)
 
+    radial = {
+        laplace_kernel: _laplace_radial,
+        helmholtz_kernel: _helmholtz_radial,
+        modified_helmholtz_kernel: _modified_helmholtz_radial,
+    }.get(kernel_function)
+    # Keep the original reduction order without sorting at each application.
+    indptr = grid_data.element_neighbor_indexptr
+    neighbours = grid_data.element_neighbor_indices.copy()
+    for i in range(len(indptr) - 1):
+        neighbours[indptr[i]:indptr[i+1]].sort()
+
     def evaluator(coeffs):
         """Actually evaluate the near field correction."""
         with bempp_cl.api.Timer(message="Singular Corrections Evaluator."):
+            if radial is not None and dtype == _np.dtype("float64"):
+                return _apply_near_field(
+                    global_points, neighbours, indptr, coeffs.ravel(),
+                    radial, kernel_parameters, result_type,
+                )
             return numba_evaluate_local_interactions(
-                grid_data,
-                global_points,
-                coeffs,
-                kernel_function,
-                kernel_parameters,
-                dtype,
-                result_type,
+                grid_data, global_points, coeffs, kernel_function, kernel_parameters, dtype, result_type,
             )
 
+    if radial is not None and dtype == _np.dtype("float64"):
+        def evaluate_values(charges):
+            return _apply_near_values(
+                global_points, neighbours, indptr, charges.ravel(), radial,
+                kernel_parameters, _np.result_type(result_type, charges.dtype),
+            )
+        def evaluate_batch(charges):
+            return _apply_near_batch(
+                global_points, neighbours, indptr, charges, radial,
+                kernel_parameters, _np.result_type(result_type, charges.dtype),
+            )
+
+        evaluator.evaluate_values = evaluate_values
+        evaluator.evaluate_batch = evaluate_batch
+
     return evaluator
+
+
+@_numba.njit(inline="always")
+def _laplace_radial(r, options):
+    value = M_INV_4PI / r
+    return value, -value
+
+
+@_numba.njit(inline="always")
+def _modified_helmholtz_radial(r, options):
+    phase = -options[0] * r
+    value = M_INV_4PI * _np.exp(phase) / r
+    return value, (phase - 1.0) * value
+
+
+@_numba.njit(inline="always")
+def _helmholtz_radial(r, options):
+    phase = options[0] * r
+    decay = -options[1] * r
+    value = M_INV_4PI * (_np.cos(phase) + 1j * _np.sin(phase)) / r
+    if options[1] != 0.0:
+        value *= _np.exp(decay)
+    return value, (decay - 1.0 + 1j * phase) * value
+
+
+@_numba.njit(parallel=True, fastmath=True, error_model="numpy")
+def _apply_near_field(points, neighbours, indptr, charges, radial, options, result_type):
+    """Accumulate potentials and gradients without forming local interaction matrices."""
+    n = points.shape[2]
+    result = _np.empty(4 * points.shape[0] * n, dtype=result_type)
+    for t in _numba.prange(points.shape[0]):
+        for i in range(n):
+            potential = gx = gy = gz = result_type.type(0)
+            for index in range(indptr[t], indptr[t+1]):
+                s = neighbours[index]
+                for j in range(n):
+                    dx = points[t, 0, i] - points[s, 0, j]
+                    dy = points[t, 1, i] - points[s, 1, j]
+                    dz = points[t, 2, i] - points[s, 2, j]
+                    r2 = dx*dx + dy*dy + dz*dz
+                    if r2 == 0.0:
+                        continue
+                    value, derivative = radial(_np.sqrt(r2), options)
+                    charge = charges[s*n+j]
+                    potential += value * charge
+                    factor = (derivative / r2) * charge
+                    gx += dx * factor
+                    gy += dy * factor
+                    gz += dz * factor
+            offset = 4 * (t*n + i)
+            result[offset] = potential
+            result[offset+1] = gx
+            result[offset+2] = gy
+            result[offset+3] = gz
+    return result
+
+
+@_numba.njit(parallel=True, fastmath=True, error_model="numpy")
+def _apply_near_values(points, neighbours, indptr, charges, radial, options, result_type):
+    """Accumulate only potentials. Inlining drops the unused radial derivative."""
+    n = points.shape[2]
+    result = _np.empty(points.shape[0] * n, dtype=result_type)
+    for t in _numba.prange(points.shape[0]):
+        for i in range(n):
+            potential = result_type.type(0)
+            for index in range(indptr[t], indptr[t+1]):
+                s = neighbours[index]
+                for j in range(n):
+                    dx = points[t, 0, i] - points[s, 0, j]
+                    dy = points[t, 1, i] - points[s, 1, j]
+                    dz = points[t, 2, i] - points[s, 2, j]
+                    r2 = dx*dx + dy*dy + dz*dz
+                    if r2 != 0.0:
+                        value, _ = radial(_np.sqrt(r2), options)
+                        potential += value * charges[s*n+j]
+            result[t*n+i] = potential
+    return result
+
+
+@_numba.njit(parallel=True, fastmath=True, error_model="numpy")
+def _apply_near_batch(points, neighbours, indptr, charges, radial, options, result_type):
+    """Evaluate the radial kernel once per pair for all densities."""
+    n = points.shape[2]
+    width = charges.shape[0]
+    result = _np.empty((width, points.shape[0] * n), dtype=result_type)
+    for t in _numba.prange(points.shape[0]):
+        sums = _np.empty(width, dtype=result_type)
+        for i in range(n):
+            sums.fill(0)
+            for index in range(indptr[t], indptr[t+1]):
+                s = neighbours[index]
+                for j in range(n):
+                    dx = points[t, 0, i] - points[s, 0, j]
+                    dy = points[t, 1, i] - points[s, 1, j]
+                    dz = points[t, 2, i] - points[s, 2, j]
+                    r2 = dx*dx + dy*dy + dz*dz
+                    if r2 != 0.0:
+                        value, _ = radial(_np.sqrt(r2), options)
+                        for col in range(width):
+                            sums[col] += value * charges[col, s*n+j]
+            for col in range(width):
+                result[col, t*n+i] = sums[col]
+    return result
 
 
 @_numba.njit

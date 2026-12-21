@@ -1050,15 +1050,16 @@ def default_scalar_regular_kernel(
             for trial_element_index in range(n_trial_elements):
                 if is_adjacent[trial_element_index]:
                     continue
-                trial_element = trial_elements[trial_element_index]
-                for test_fun_index in range(nshape_test):
-                    for trial_fun_index in range(nshape_trial):
-                        for quad_point_index in range(n_quad_points):
-                            local_result[trial_element_index, test_fun_index, trial_fun_index] += (
-                                tmp[trial_element_index * n_quad_points + quad_point_index]
-                                * local_trial_fun_values[0, trial_fun_index, quad_point_index]
-                                * local_test_fun_values[0, test_fun_index, test_point_index]
-                            )
+                # Contract the trial quadrature once per trial function.
+                # The test basis is constant over that inner quadrature.
+                for trial_fun_index in range(nshape_trial):
+                    weighted = 0.0
+                    for q in range(n_quad_points):
+                        weighted += tmp[trial_element_index * n_quad_points + q] * local_trial_fun_values[0, trial_fun_index, q]
+                    for test_fun_index in range(nshape_test):
+                        local_result[trial_element_index, test_fun_index, trial_fun_index] += (
+                            weighted * local_test_fun_values[0, test_fun_index, test_point_index]
+                        )
 
         for trial_element_index in range(n_trial_elements):
             trial_element = trial_elements[trial_element_index]
@@ -1195,18 +1196,20 @@ def laplace_hypersingular_regular(
             for trial_element_index in range(n_trial_elements):
                 if is_adjacent[trial_element_index]:
                     continue
-                for test_fun_index in range(nshape_test):
-                    for trial_fun_index in range(nshape_trial):
-                        for quad_point_index in range(n_quad_points):
-                            curl_product = 0.0
-                            for dim in range(3):
-                                curl_product += (
-                                    test_surface_curls[dim, test_fun_index, test_point_index]
-                                    * trial_surface_curls[trial_element_index, dim, trial_fun_index, quad_point_index]
-                                )
-                            local_result[trial_element_index, test_fun_index, trial_fun_index] += (
-                                tmp[trial_element_index * n_quad_points + quad_point_index] * curl_product
-                            )
+                # Contract trial curls once for all test functions at this point.
+                for j in range(nshape_trial):
+                    cx, cy, cz = 0.0, 0.0, 0.0
+                    for q in range(n_quad_points):
+                        value = tmp[trial_element_index * n_quad_points + q]
+                        cx += value * trial_surface_curls[trial_element_index, 0, j, q]
+                        cy += value * trial_surface_curls[trial_element_index, 1, j, q]
+                        cz += value * trial_surface_curls[trial_element_index, 2, j, q]
+                    for i_test in range(nshape_test):
+                        local_result[trial_element_index, i_test, j] += (
+                            cx * test_surface_curls[0, i_test, test_point_index]
+                            + cy * test_surface_curls[1, i_test, test_point_index]
+                            + cz * test_surface_curls[2, i_test, test_point_index]
+                        )
 
         for trial_element_index in range(n_trial_elements):
             trial_element = trial_elements[trial_element_index]
@@ -1329,25 +1332,24 @@ def helmholtz_hypersingular_regular(
                 if is_adjacent[trial_element_index]:
                     continue
                 normal_prod = _np.dot(test_normal, trial_normals_vec[trial_element_index])
-                for test_fun_index in range(nshape_test):
-                    for trial_fun_index in range(nshape_trial):
-                        for quad_point_index in range(n_quad_points):
-                            curl_product = 0.0
-                            for dim in range(3):
-                                curl_product += (
-                                    test_surface_curls[dim, test_fun_index, test_point_index]
-                                    * trial_surface_curls[trial_element_index, dim, trial_fun_index, quad_point_index]
-                                )
-                            local_result[trial_element_index, test_fun_index, trial_fun_index] += tmp[
-                                trial_element_index * n_quad_points + quad_point_index
-                            ] * (
-                                curl_product
-                                - wavenumber
-                                * wavenumber
-                                * local_test_fun_values[0, test_fun_index, test_point_index]
-                                * local_trial_fun_values[0, trial_fun_index, quad_point_index]
-                                * normal_prod
-                            )
+                # Contract trial curls once for all test functions at this point.
+                for j in range(nshape_trial):
+                    cx, cy, cz = 0.0, 0.0, 0.0
+                    phi = 0.0
+                    for q in range(n_quad_points):
+                        value = tmp[trial_element_index * n_quad_points + q]
+                        cx += value * trial_surface_curls[trial_element_index, 0, j, q]
+                        cy += value * trial_surface_curls[trial_element_index, 1, j, q]
+                        cz += value * trial_surface_curls[trial_element_index, 2, j, q]
+                        phi += value * local_trial_fun_values[0, j, q]
+                    phi *= wavenumber * wavenumber * normal_prod
+                    for i_test in range(nshape_test):
+                        local_result[trial_element_index, i_test, j] += (
+                            cx * test_surface_curls[0, i_test, test_point_index]
+                            + cy * test_surface_curls[1, i_test, test_point_index]
+                            + cz * test_surface_curls[2, i_test, test_point_index]
+                            - phi * local_test_fun_values[0, i_test, test_point_index]
+                        )
 
         for trial_element_index in range(n_trial_elements):
             trial_element = trial_elements[trial_element_index]
@@ -1470,25 +1472,24 @@ def modified_helmholtz_hypersingular_regular(
                 if is_adjacent[trial_element_index]:
                     continue
                 normal_prod = _np.dot(test_normal, trial_normals_vec[trial_element_index])
-                for test_fun_index in range(nshape_test):
-                    for trial_fun_index in range(nshape_trial):
-                        for quad_point_index in range(n_quad_points):
-                            curl_product = 0.0
-                            for dim in range(3):
-                                curl_product += (
-                                    test_surface_curls[dim, test_fun_index, test_point_index]
-                                    * trial_surface_curls[trial_element_index, dim, trial_fun_index, quad_point_index]
-                                )
-                            local_result[trial_element_index, test_fun_index, trial_fun_index] += tmp[
-                                trial_element_index * n_quad_points + quad_point_index
-                            ] * (
-                                curl_product
-                                + wavenumber
-                                * wavenumber
-                                * local_test_fun_values[0, test_fun_index, test_point_index]
-                                * local_trial_fun_values[0, trial_fun_index, quad_point_index]
-                                * normal_prod
-                            )
+                # Contract trial curls once for all test functions at this point.
+                for j in range(nshape_trial):
+                    cx, cy, cz = 0.0, 0.0, 0.0
+                    phi = 0.0
+                    for q in range(n_quad_points):
+                        value = tmp[trial_element_index * n_quad_points + q]
+                        cx += value * trial_surface_curls[trial_element_index, 0, j, q]
+                        cy += value * trial_surface_curls[trial_element_index, 1, j, q]
+                        cz += value * trial_surface_curls[trial_element_index, 2, j, q]
+                        phi += value * local_trial_fun_values[0, j, q]
+                    phi *= wavenumber * wavenumber * normal_prod
+                    for i_test in range(nshape_test):
+                        local_result[trial_element_index, i_test, j] += (
+                            cx * test_surface_curls[0, i_test, test_point_index]
+                            + cy * test_surface_curls[1, i_test, test_point_index]
+                            + cz * test_surface_curls[2, i_test, test_point_index]
+                            + phi * local_test_fun_values[0, i_test, test_point_index]
+                        )
 
         for trial_element_index in range(n_trial_elements):
             trial_element = trial_elements[trial_element_index]
@@ -1528,6 +1529,9 @@ def default_scalar_singular_kernel(
 ):
     """Evaluate singular kernel."""
     nelements = len(test_elements)
+    # The points are a small table of reference rules shared by all pairs.
+    test_basis = test_shapeset(test_points)[0]
+    trial_basis = trial_shapeset(trial_points)[0]
 
     for index in _numba.prange(nelements):
         test_element = test_elements[index]
@@ -1540,8 +1544,8 @@ def default_scalar_singular_kernel(
         trial_local_points = trial_points[:, trial_offset : trial_offset + npoints]
         test_global_points = grid_data.local2global(test_element, test_local_points)
         trial_global_points = grid_data.local2global(trial_element, trial_local_points)
-        test_fun_values = test_shapeset(test_points[:, test_offset : test_offset + npoints])
-        trial_fun_values = trial_shapeset(trial_points[:, trial_offset : trial_offset + npoints])
+        test_fun_values = test_basis[:, test_offset : test_offset + npoints]
+        trial_fun_values = trial_basis[:, trial_offset : trial_offset + npoints]
         kernel_values = kernel_evaluator(
             test_global_points,
             trial_global_points,
@@ -1549,18 +1553,76 @@ def default_scalar_singular_kernel(
             grid_data.normals[trial_element] * trial_normal_multipliers[trial_element],
             kernel_parameters,
         )
-        for test_fun_index in range(nshape_test):
-            for trial_fun_index in range(nshape_trial):
-                for point_index in range(npoints):
-                    result[nshape_trial * nshape_test * index + test_fun_index * nshape_trial + trial_fun_index] += (
-                        kernel_values[point_index]
-                        * quad_weights[weights_offset + point_index]
-                        * test_fun_values[0, test_fun_index, point_index]
-                        * trial_fun_values[0, trial_fun_index, point_index]
-                    )
-                result[nshape_trial * nshape_test * index + test_fun_index * nshape_trial + trial_fun_index] *= (
-                    grid_data.integration_elements[test_element] * grid_data.integration_elements[trial_element]
-                )
+        scale = grid_data.integration_elements[test_element] * grid_data.integration_elements[trial_element]
+        for q in range(npoints):
+            kernel_values[q] *= quad_weights[weights_offset + q]
+        # P4 has 225 local entries sharing the same quadrature. Work on a
+        # short interval of each basis row so the active data fits in cache.
+        # Three trial functions share one weighted test value.
+        offset = nshape_trial * nshape_test * index
+        for start in range(0, npoints, 256):
+            end = min(start + 256, npoints)
+            for i in range(nshape_test):
+                row = offset + i * nshape_trial
+                stop = nshape_trial - nshape_trial % 3
+                for j in range(0, stop, 3):
+                    a0, a1, a2 = 0.0, 0.0, 0.0
+                    for q in range(start, end):
+                        weight = kernel_values[q] * test_fun_values[i, q]
+                        a0 += weight * trial_fun_values[j, q]
+                        a1 += weight * trial_fun_values[j+1, q]
+                        a2 += weight * trial_fun_values[j+2, q]
+                    result[row+j] += a0 * scale
+                    result[row+j+1] += a1 * scale
+                    result[row+j+2] += a2 * scale
+                for j in range(stop, nshape_trial):
+                    total = 0.0
+                    for q in range(start, end):
+                        total += kernel_values[q] * test_fun_values[i, q] * trial_fun_values[j, q]
+                    result[row+j] += total * scale
+
+
+@_numba.njit(parallel=True, error_model="numpy", fastmath=True)
+def scalar_affine_hypersingular(
+    grid, test_points, trial_points, weights, tests, trials, test_offsets, trial_offsets,
+    weight_offsets, counts, test_signs, trial_signs, test_values, trial_values, test_grad,
+    trial_grad, kernel, options, mass_factor, result,
+):
+    """Integrate scalar surface curls on affine triangles using reference gradients."""
+    nt, nr = test_values.shape[0], trial_values.shape[0]
+    for pair in _numba.prange(len(tests)):
+        t, r = tests[pair], trials[pair]
+        a, b, w, n = test_offsets[pair], trial_offsets[pair], weight_offsets[pair], counts[pair]
+        tn = grid.normals[t] * test_signs[t]
+        rn = grid.normals[r] * trial_signs[r]
+        values = kernel(
+            grid.local2global(t, test_points[:, a:a+n]),
+            grid.local2global(r, trial_points[:, b:b+n]), tn, rn, options,
+        )
+        for q in range(n):
+            values[q] *= weights[w + q]
+
+        # For B = normal cross J^(-T), the curl product is
+        # grad_test.T @ (B_test.T @ B_trial) @ grad_trial.
+        # The 2x2 metric is constant over this triangle pair.
+        metric = _np.empty((2, 2))
+        for i in range(2):
+            u = _np.cross(tn, grid.jac_inv_trans[t, :, i])
+            for j in range(2):
+                v = _np.cross(rn, grid.jac_inv_trans[r, :, j])
+                metric[i, j] = u[0]*v[0] + u[1]*v[1] + u[2]*v[2]
+        scale = grid.integration_elements[t] * grid.integration_elements[r]
+        mass = mass_factor * _np.dot(tn, rn)
+        for i in range(nt):
+            for j in range(nr):
+                total = 0.0
+                for q in range(n):
+                    x = trial_grad[0, j, b+q]
+                    y = trial_grad[1, j, b+q]
+                    curl = (test_grad[0, i, a+q] * (metric[0, 0]*x + metric[0, 1]*y)
+                            + test_grad[1, i, a+q] * (metric[1, 0]*x + metric[1, 1]*y))
+                    total += values[q] * (curl + mass * test_values[i, a+q] * trial_values[j, b+q])
+                result[(pair * nt + i) * nr + j] = total * scale
 
 
 @_numba.jit(nopython=True, parallel=True, error_model="numpy", fastmath=True, boundscheck=False)

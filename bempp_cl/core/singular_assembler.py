@@ -6,6 +6,7 @@ from bempp_cl.api.assembly import assembler as _assembler
 from bempp_cl.api.integration import duffy_galerkin as _duffy_galerkin
 
 import collections as _collections
+from functools import lru_cache as _lru_cache
 
 
 class SingularAssembler(_assembler.AssemblerBase):
@@ -52,11 +53,10 @@ class SingularAssembler(_assembler.AssemblerBase):
         )
         global_rows = test_local2global[rows]
         global_cols = trial_local2global[cols]
-        global_values = (
-            values
-            * trial_multipliers[cols].astype(values.dtype, copy=False)
-            * test_multipliers[rows].astype(values.dtype, copy=False)
-        )
+        # The local result belongs to this assembly and is no longer needed.
+        global_values = values
+        global_values *= trial_multipliers[cols]
+        global_values *= test_multipliers[rows]
 
         if self.parameters.assembly.always_promote_to_double:
             global_values = promote_to_double_precision(global_values)
@@ -111,6 +111,18 @@ def assemble_singular_part(
         number_of_quad_points,
     ] = rule.get_arrays()
 
+    if (device_interface == "numba" and precision == "double"
+            and operator_descriptor.assembly_type == "default_scalar"
+            and domain.shapeset.identifier == dual_to_range.shapeset.identifier == "p0_discontinuous"):
+        from .scalar_dp0 import assemble_dp0
+
+        values = assemble_dp0(
+            operator_descriptor, domain, dual_to_range, test_points, trial_points, quad_weights,
+            test_elements, trial_elements, test_offsets, trial_offsets, weights_offsets, number_of_quad_points,
+        )
+        if values is not None:
+            return test_elements, trial_elements, values
+
     if is_complex:
         result_type = get_type(precision).complex
     else:
@@ -141,23 +153,33 @@ def assemble_singular_part(
             result,
         )
 
-    irange = _np.arange(number_of_test_shape_functions)
-    jrange = _np.arange(number_of_trial_shape_functions)
+    if number_of_test_shape_functions == number_of_trial_shape_functions == 1:
+        return test_elements, trial_elements, result
 
-    i_ind = _np.tile(_np.repeat(irange, number_of_trial_shape_functions), len(rule.trial_indices)) + _np.repeat(
-        rule.test_indices * number_of_test_shape_functions,
-        number_of_test_shape_functions * number_of_trial_shape_functions,
-    )
-
-    j_ind = _np.tile(_np.tile(jrange, number_of_test_shape_functions), len(rule.trial_indices)) + _np.repeat(
-        rule.trial_indices * number_of_trial_shape_functions,
-        number_of_test_shape_functions * number_of_trial_shape_functions,
-    )
+    # Broadcast directly into the two COO index arrays. The P4 case has
+    # 225 entries per pair, so avoid any extra pair-sized repeats or tiles.
+    nt, nr = number_of_test_shape_functions, number_of_trial_shape_functions
+    limit = int(grid.number_of_elements) * max(nt, nr)
+    dtype = _np.int32 if limit <= _np.iinfo(_np.int32).max else _np.int64
+    shape = (len(test_elements), nt, nr)
+    rows = test_elements.astype(dtype)[:, None] * nt + _np.arange(nt, dtype=dtype)
+    cols = trial_elements.astype(dtype)[:, None] * nr + _np.arange(nr, dtype=dtype)
+    i_ind = _np.broadcast_to(rows[:, :, None], shape).ravel()
+    j_ind = _np.broadcast_to(cols[:, None, :], shape).ravel()
 
     return (i_ind, j_ind, result)
 
 
 _SingularQuadratureRule = _collections.namedtuple("_QuadratureRule", "test_points trial_points weights")
+
+
+@_lru_cache(maxsize=6)
+def _reference_rule(order, adjacency):
+    """Share immutable Duffy rules across operators, independent of grid or support."""
+    rule = _SingularQuadratureRule(*_duffy_galerkin.rule(order, adjacency))
+    for array in rule:
+        array.flags.writeable = False
+    return rule
 
 
 class _SingularQuadratureRuleInterfaceGalerkin(object):
@@ -170,11 +192,11 @@ class _SingularQuadratureRuleInterfaceGalerkin(object):
         self._test_indices = None
         self._trial_indices = None
 
-        self._coincident_rule = _SingularQuadratureRule(*_duffy_galerkin.rule(order, "coincident"))
+        self._coincident_rule = _reference_rule(order, "coincident")
 
-        self._edge_adjacent_rule = _SingularQuadratureRule(*_duffy_galerkin.rule(order, "edge_adjacent"))
+        self._edge_adjacent_rule = _reference_rule(order, "edge_adjacent")
 
-        self._vertex_adjacent_rule = _SingularQuadratureRule(*_duffy_galerkin.rule(order, "vertex_adjacent"))
+        self._vertex_adjacent_rule = _reference_rule(order, "vertex_adjacent")
 
         # Iterate through the singular pairs and only add those that are
         # in the support of the space.
@@ -184,20 +206,16 @@ class _SingularQuadratureRuleInterfaceGalerkin(object):
         self._coincident_indices = _np.flatnonzero(test_support * trial_support)
         self._index_count["coincident"] = len(self._coincident_indices)
 
-        # test_support and trial_support are boolean arrays.
-        # * operation corresponds to and op between the arrays.
+        if test_support.all() and trial_support.all():
+            # The offset construction only reads these arrays.
+            self._edge_adjacency = grid.edge_adjacency
+            self._vertex_adjacency = grid.vertex_adjacency
+        else:
+            def supported(pairs):
+                return pairs[:, test_support[pairs[0]] & trial_support[pairs[1]]]
 
-        edge_adjacent_pairs = _np.flatnonzero(
-            test_support[grid.edge_adjacency[0, :]] * trial_support[grid.edge_adjacency[1, :]]
-        )
-
-        self._edge_adjacency = grid.edge_adjacency[:, edge_adjacent_pairs]
-
-        vertex_adjacent_pairs = _np.flatnonzero(
-            test_support[grid.vertex_adjacency[0, :]] * trial_support[grid.vertex_adjacency[1, :]]
-        )
-
-        self._vertex_adjacency = grid.vertex_adjacency[:, vertex_adjacent_pairs]
+            self._edge_adjacency = supported(grid.edge_adjacency)
+            self._vertex_adjacency = supported(grid.vertex_adjacency)
 
         self._index_count["edge_adjacent"] = self._edge_adjacency.shape[1]
         self._index_count["vertex_adjacent"] = self._vertex_adjacency.shape[1]

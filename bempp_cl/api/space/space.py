@@ -327,7 +327,6 @@ class FunctionSpace(object):
     ):
         """Initialize the space."""
         from .shapesets import Shapeset
-        from scipy.sparse import coo_matrix
         from bempp_cl.api.utils.helpers import create_unique_id
 
         self._grid = grid
@@ -368,52 +367,11 @@ class FunctionSpace(object):
         number_of_grid_dofs = 1 + _np.max(self._local2global_map)
         self._grid_dof_count = number_of_grid_dofs
 
-        # Number of shape functions
-        nshape_fun = self.number_of_shape_functions
-
-        # Generate map to localised space
-
-        self._map_to_localised_space = coo_matrix(
-            (
-                self._local_multipliers[self._support].ravel(),
-                (
-                    _np.arange(nshape_fun * self._number_of_support_elements),
-                    self._local2global_map[self._support].ravel(),
-                ),
-            ),
-            shape=(nshape_fun * self._number_of_support_elements, self._grid_dof_count),
-            dtype="float64",
-        ).tocsr()
-
-        # Generate map to full grid
-        # This works like the map to the localised grid.
-        # But if the space is defined over a subgrid it
-        # maps to the localised space on the full grid.
-
-        self._map_to_full_grid = coo_matrix(
-            (
-                self._local_multipliers[self._support].ravel(),
-                (
-                    nshape_fun * _np.repeat(self._support_elements, nshape_fun)
-                    + _np.tile(_np.arange(nshape_fun), self._number_of_support_elements),
-                    self._local2global_map[self._support].ravel(),
-                ),
-            ),
-            shape=(nshape_fun * self._grid.number_of_elements, number_of_grid_dofs),
-            dtype="float64",
-        ).tocsr()
-
-        # Create localised space.
-
-        # First check if space is already a localised space.
-        # For this we need that all multipliers are 1 and all global
-        # dofs are each only associated with one local dof.
-
-        if is_localised:
-            self._localised_space = self
-        else:
-            # Create a new localised space
-            self._localised_space = make_localised_space(self)
+        # Most operators use only one of these maps. In particular sparse
+        # assembly and direct evaluation do not need both CSR copies.
+        self._map_to_localised_space = None
+        self._map_to_full_grid = None
+        self._localised_space = self if is_localised else None
 
     @property
     def grid(self):
@@ -512,12 +470,14 @@ class FunctionSpace(object):
     @property
     def localised_space(self):
         """Return the elementwise defined space."""
+        if self._localised_space is None:
+            self._localised_space = make_localised_space(self)
         return self._localised_space
 
     @property
     def is_localised(self):
         """Return true if space is localised."""
-        return self.localised_space == self
+        return self._localised_space is self
 
     @property
     def color_map(self):
@@ -536,12 +496,35 @@ class FunctionSpace(object):
     @property
     def map_to_localised_space(self):
         """Return a sparse matrix that maps dofs to localised space."""
+        if self._map_to_localised_space is None:
+            self._map_to_localised_space = self._build_dof_map(False)
         return self._map_to_localised_space
 
     @property
     def map_to_full_grid(self):
         """Return a sparse matrix that maps dofs to localised space on full grid."""
+        if self._map_to_full_grid is None:
+            self._map_to_full_grid = self._build_dof_map(True)
         return self._map_to_full_grid
+
+    def _build_dof_map(self, full):
+        from scipy.sparse import csr_matrix
+
+        width = self.number_of_shape_functions
+        values = self._local_multipliers[self._support].ravel()
+        columns = self._local2global_map[self._support].ravel()
+        n = self.grid.number_of_elements if full else self.number_of_support_elements
+        dtype = _np.int32 if max(int(self.grid_dof_count), n * width) < 2**31 else _np.int64
+        if full and n != self.number_of_support_elements:
+            # Leave empty rows for unsupported elements.
+            ptr = _np.empty(n * width + 1, dtype=dtype)
+            ptr[0] = 0
+            ptr[1:].reshape(n, width)[:] = self._support[:, None]
+            _np.cumsum(ptr, out=ptr)
+        else:
+            ptr = _np.arange(n * width + 1, dtype=dtype)
+        return csr_matrix((values, columns.astype(dtype, copy=False), ptr),
+                          shape=(n * width, self.grid_dof_count))
 
     @property
     def dof_transformation(self):
@@ -751,6 +734,17 @@ class FunctionSpace(object):
 
 def return_compatible_representation(*args):
     """Return representation of spaces on same grid."""
+    # An ordinary P space constructed directly on a cached refinement does
+    # not carry is_barycentric. Only lift the coarse side of a nested pair.
+    if len(args) == 2 and args[0].grid is not args[1].grid:
+        for i in (0, 1):
+            if getattr(args[i].grid, "_barycentric_grid", None) is args[1-i].grid:
+                lifted = args[i].barycentric_representation()
+                if lifted is not None and lifted.grid is args[1-i].grid:
+                    return (lifted, args[1]) if i == 0 else (args[0], lifted)
+    if args and all(space.grid is args[0].grid for space in args):
+        return args
+
     # Check if at least one space is barycentric.
     is_barycentric = any([space.is_barycentric for space in args])
 
@@ -792,6 +786,12 @@ def map_space_to_points(space, quadrature_order=None, return_transpose=False):
 
     number_of_local_points = local_points.shape[1]
     number_of_vertices = number_of_local_points * grid.number_of_elements
+
+    if space.numba_evaluate is _numba_evaluate and space.codomain_dimension == 1:
+        from .scalar_maps import scalar_point_map
+
+        transform = scalar_point_map(space, local_points, weights)
+        return transform.T if return_transpose else transform
 
     data, global_indices, vertex_indices = map_space_to_points_impl(
         grid.data("double"),
@@ -852,7 +852,7 @@ def map_space_to_points_impl(
     global_indices = _np.empty(nlocal * number_of_support_elements, dtype=_np.int64)
     vertex_indices = _np.empty(nlocal * number_of_support_elements, dtype=_np.int64)
 
-    for elem in support_elements:
+    for pos, elem in enumerate(support_elements):
         basis_values = (
             numba_evaluate(
                 elem,
@@ -865,12 +865,12 @@ def map_space_to_points_impl(
             * weights
             * grid_data.integration_elements[elem]
         )
-        data[elem * nlocal : (1 + elem) * nlocal] = basis_values.ravel()
+        data[pos * nlocal : (1 + pos) * nlocal] = basis_values.ravel()
         for index in range(number_of_shape_functions):
             vertex_indices[
-                elem * nlocal + index * number_of_local_points : elem * nlocal + (1 + index) * number_of_local_points
+                pos * nlocal + index * number_of_local_points : pos * nlocal + (1 + index) * number_of_local_points
             ] = _np.arange(elem * number_of_local_points, (1 + elem) * number_of_local_points)
-        global_indices[elem * nlocal : (1 + elem) * nlocal] = _np.repeat(local2global[elem, :], number_of_local_points)
+        global_indices[pos * nlocal : (1 + pos) * nlocal] = _np.repeat(local2global[elem, :], number_of_local_points)
 
     return (data, global_indices, vertex_indices)
 
@@ -884,22 +884,15 @@ def _process_segments(grid, support_elements, segments, swapped_normals):
         swapped_normals = {}
 
     number_of_elements = grid.number_of_elements
-    normal_multipliers = _np.zeros(number_of_elements, dtype=_np.int32)
-
-    for element_index in range(number_of_elements):
-        if grid.domain_indices[element_index] in swapped_normals:
-            normal_multipliers[element_index] = -1
-        else:
-            normal_multipliers[element_index] = 1
+    normal_multipliers = _np.ones(number_of_elements, dtype=_np.int32)
+    if len(swapped_normals):
+        normal_multipliers[_np.isin(grid.domain_indices, list(swapped_normals))] = -1
 
     if support_elements is not None:
         support = _np.full(number_of_elements, False, dtype=bool)
         support[support_elements] = True
     elif segments is not None:
-        support = _np.full(number_of_elements, False, dtype=bool)
-        for element_index in range(number_of_elements):
-            if grid.domain_indices[element_index] in segments:
-                support[element_index] = True
+        support = _np.isin(grid.domain_indices, list(segments))
     else:
         support = _np.full(number_of_elements, True, dtype=bool)
 
@@ -942,7 +935,6 @@ def make_localised_space(space):
 
     surface_curl = space.numba_surface_curl if space.has_surface_curl else None
 
-    global2local_map = invert_local2global(local2global_map, local_multipliers)
 
     return (
         SpaceBuilder(space.grid)
@@ -954,7 +946,6 @@ def make_localised_space(space):
         .set_is_localised(True)
         .set_identifier(space.identifier + "_localised")
         .set_local2global(local2global_map)
-        .set_global2local(global2local_map)
         .set_local_multipliers(local_multipliers)
         .set_numba_evaluator(space.numba_evaluate)
         .set_numba_surface_gradient(surface_gradient)

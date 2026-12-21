@@ -106,12 +106,17 @@ def get_fmm_interface(domain, dual_to_range, mode, wavenumber, parameters=None, 
 
     key = (
         backend,
+        getattr(parameters.fmm, "kifmm_precision", "double"),
         domain.grid.id,
         dual_to_range.grid.id,
         mode,
         wavenumber,
         parameters.fmm.expansion_order,
         parameters.fmm.ncrit,
+        parameters.quadrature.regular,
+        getattr(parameters.fmm, "kifmm_prune_empty", False),
+        device_interface,
+        bempp_cl.api.GLOBAL_PARAMETERS.fmm.near_field_representation,
     )
 
     interface = _FMM_CACHE.get(key, None)
@@ -149,7 +154,8 @@ def get_fmm_potential_interface(space, points, mode, wavenumber, parameters=None
     backend = _resolve_backend(parameters, backend)
     points_hash = hash(points.data.tobytes())
 
-    key = (backend, space.grid.id, points_hash, mode, wavenumber, parameters.fmm.expansion_order, parameters.fmm.ncrit)
+    key = (backend, getattr(parameters.fmm, "kifmm_precision", "double"), space.grid.id, points_hash, mode, wavenumber, parameters.fmm.expansion_order,
+           parameters.fmm.ncrit, parameters.quadrature.regular)
 
     interface = _FMM_POTENTIAL_CACHE.get(key, None)
 
@@ -161,7 +167,7 @@ def get_fmm_potential_interface(space, points, mode, wavenumber, parameters=None
         else:
             raise ValueError(f"Unknown FMM backend '{backend}'.")
 
-        quadrature_order = bempp_cl.api.GLOBAL_PARAMETERS.quadrature.regular
+        quadrature_order = parameters.quadrature.regular
 
         interface = InterfaceClass(
             space.grid.map_to_point_cloud(quadrature_order, precision="double"),
@@ -171,6 +177,7 @@ def get_fmm_potential_interface(space, points, mode, wavenumber, parameters=None
             parameters.fmm.depth,
             parameters.fmm.expansion_order,
             parameters.fmm.ncrit,
+            **({"native_precision": getattr(parameters.fmm, "kifmm_precision", "double")} if backend == "kifmm" else {}),
         )
         _FMM_POTENTIAL_CACHE[key] = interface
     else:
@@ -187,7 +194,13 @@ def get_space_map_to_points(space, quadrature_order, return_transpose=False):
     result = _POINT_MAP_CACHE.get(key, None)
 
     if result is None:
-        result = space.map_to_points(quadrature_order, return_transpose=return_transpose)
+        # These real quadrature maps are transposes of one another. Share
+        # the underlying sparse data and the DOF transformations.
+        other = _POINT_MAP_CACHE.get((space.id, quadrature_order, not return_transpose))
+        if other is None:
+            result = space.map_to_points(quadrature_order, return_transpose=return_transpose)
+        else:
+            result = other.T
         _POINT_MAP_CACHE[key] = result
 
     return result
@@ -226,6 +239,9 @@ class FmmPotentialAssembler(object):
 
     def __init__(self, space, operator_descriptor, points, device_interface, parameters, backend="auto"):
         """Initialise FMM Potential Assembler."""
+        if "_far_field_" in operator_descriptor.identifier:
+            # A direction on the unit sphere is not a physical target point.
+            raise NotImplementedError("Far-field patterns require assembler='dense'.")
         mode = get_mode_from_operator_identifier(operator_descriptor.identifier)
 
         if mode == "laplace":
@@ -307,8 +323,23 @@ class FmmAssembler(_assembler.AssemblerBase):
         )
 
         self.dtype = _operator_result_dtype(operator_descriptor)
+        # The modified Helmholtz matrix is real, but the native KiFMM
+        # evaluator propagates both parts of a complex charge in one pass.
+        self.supports_complex_charges = (
+            mode == "modified_helmholtz" and _resolve_backend(self.parameters, self._backend) == "kifmm"
+        )
 
+        self.apply_columns = self.apply_adjoint_columns = None
+        batch = getattr(self._evaluator, "batch", None)
+        if batch is not None:
+            self.apply_columns = lambda x: batch(x).astype(self._action_dtype(x), copy=False)
+            self.apply_adjoint_columns = self._apply_adjoint_columns
         return GenericDiscreteBoundaryOperator(self)
+
+    def _action_dtype(self, x):
+        if self.supports_complex_charges and _np.iscomplexobj(x):
+            return _np.promote_types(self.dtype, _np.complex64)
+        return self.dtype
 
     def matvec(self, x):
         """Perform a matvec."""
@@ -317,7 +348,7 @@ class FmmAssembler(_assembler.AssemblerBase):
         if ndim > 2:
             raise ValueError("x must have shape (N, ) or (N, 1), where N is number of elements.")
 
-        result = self._evaluator(x.ravel()).astype(self.dtype, copy=False)
+        result = self._evaluator(x.ravel()).astype(self._action_dtype(x), copy=False)
 
         if ndim == 1:
             return result
@@ -370,6 +401,14 @@ class FmmAssembler(_assembler.AssemblerBase):
             self.parameters,
         )
 
+    def _apply_adjoint_columns(self, x):
+        if self._transpose_evaluator is None:
+            self._transpose_evaluator = self._create_transpose_evaluator()
+        batch = getattr(self._transpose_evaluator, "batch", None)
+        if batch is None:
+            return _np.column_stack([self.rmatvec(v) for v in x.T])
+        return batch(x, adjoint=True).astype(self._action_dtype(x), copy=False)
+
     def rmatvec(self, x):
         """Perform a Hermitian-adjoint matvec."""
         ndim = len(x.shape)
@@ -380,12 +419,22 @@ class FmmAssembler(_assembler.AssemblerBase):
         if self._transpose_evaluator is None:
             self._transpose_evaluator = self._create_transpose_evaluator()
 
-        result = _np.conjugate(self._transpose_evaluator(_np.conjugate(x.ravel()))).astype(self.dtype, copy=False)
+        result = _np.conjugate(self._transpose_evaluator(_np.conjugate(x.ravel()))).astype(
+            self._action_dtype(x), copy=False
+        )
 
         if ndim == 1:
             return result
         else:
             return result.reshape([-1, 1])
+
+
+def _potential_values(interface, charges):
+    """Use a value-only application when supported by the current backend."""
+    evaluate = getattr(interface, "evaluate_values", None)
+    if evaluate is not None:
+        return evaluate(charges)
+    return interface.evaluate(charges)[:, 0]
 
 
 def make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_to_range, parameters):
@@ -415,51 +464,35 @@ def make_scalar_hypersingular(operator_descriptor, fmm_interface, domain, dual_t
     else:
         target_curls, target_curls_trans = compute_surface_curl_transformation(dual_to_range, order)
 
-    def evaluate_laplace_hypersingular(x):
-        """Evaluate the Laplace hypersingular kernel."""
-        fmm_res0 = target_curls_trans[0] @ fmm_interface.evaluate(source_curls[0] @ x)[:, 0]
-        fmm_res1 = target_curls_trans[1] @ fmm_interface.evaluate(source_curls[1] @ x)[:, 0]
-        fmm_res2 = target_curls_trans[2] @ fmm_interface.evaluate(source_curls[2] @ x)[:, 0]
+    def components(x, include_normals):
+        charges = [curl @ x for curl in source_curls]
+        if include_normals:
+            transformed = source_map @ x
+            charges.extend(source_normals[:, i] * transformed for i in range(3))
+        batch = getattr(fmm_interface, "evaluate_batch", None)
+        if batch is None:
+            values = [_potential_values(fmm_interface, density) for density in charges]
+        else:
+            values = batch(charges)
+        curls = sum(target_curls_trans[i] @ values[i] for i in range(3))
+        if not include_normals:
+            return curls, None
+        normal_product = sum(target_normals[:, i] * values[i+3] for i in range(3))
+        return curls, target_map @ normal_product
 
-        return fmm_res0 + fmm_res1 + fmm_res2 + singular_part @ x
+    def evaluate_laplace_hypersingular(x):
+        curls, _ = components(x, False)
+        return curls + singular_part @ x
 
     def evaluate_helmholtz_hypersingular(x):
-        """Evaluate the Helmholtz hypersingular kernel."""
         wavenumber = operator_descriptor.options[0] + 1j * operator_descriptor.options[1]
-        x_transformed = source_map @ x
-
-        fmm_res0 = target_curls_trans[0] @ fmm_interface.evaluate(source_curls[0] @ x)[:, 0]
-        fmm_res1 = target_curls_trans[1] @ fmm_interface.evaluate(source_curls[1] @ x)[:, 0]
-        fmm_res2 = target_curls_trans[2] @ fmm_interface.evaluate(source_curls[2] @ x)[:, 0]
-
-        first_part = fmm_res0 + fmm_res1 + fmm_res2
-
-        fmm_n1 = target_normals[:, 0] * fmm_interface.evaluate(source_normals[:, 0] * x_transformed)[:, 0]
-        fmm_n2 = target_normals[:, 1] * fmm_interface.evaluate(source_normals[:, 1] * x_transformed)[:, 0]
-        fmm_n3 = target_normals[:, 2] * fmm_interface.evaluate(source_normals[:, 2] * x_transformed)[:, 0]
-
-        second_part = target_map @ (fmm_n1 + fmm_n2 + fmm_n3)
-
-        return first_part - wavenumber * wavenumber * second_part + singular_part @ x
+        curls, mass = components(x, True)
+        return curls - wavenumber * wavenumber * mass + singular_part @ x
 
     def evaluate_modified_helmholtz_hypersingular(x):
-        """Evaluate the modified Helmholtz hypersingular kernel."""
         wavenumber = operator_descriptor.options[0]
-        x_transformed = source_map @ x
-
-        fmm_res0 = target_curls_trans[0] @ fmm_interface.evaluate(source_curls[0] @ x)[:, 0]
-        fmm_res1 = target_curls_trans[1] @ fmm_interface.evaluate(source_curls[1] @ x)[:, 0]
-        fmm_res2 = target_curls_trans[2] @ fmm_interface.evaluate(source_curls[2] @ x)[:, 0]
-
-        first_part = fmm_res0 + fmm_res1 + fmm_res2
-
-        fmm_n1 = target_normals[:, 0] * fmm_interface.evaluate(source_normals[:, 0] * x_transformed)[:, 0]
-        fmm_n2 = target_normals[:, 1] * fmm_interface.evaluate(source_normals[:, 1] * x_transformed)[:, 0]
-        fmm_n3 = target_normals[:, 2] * fmm_interface.evaluate(source_normals[:, 2] * x_transformed)[:, 0]
-
-        second_part = target_map @ (fmm_n1 + fmm_n2 + fmm_n3)
-
-        return first_part + wavenumber * wavenumber * second_part + singular_part @ x
+        curls, mass = components(x, True)
+        return curls + wavenumber * wavenumber * mass + singular_part @ x
 
     if operator_descriptor.identifier == "laplace_hypersingular_boundary":
         return evaluate_laplace_hypersingular
@@ -488,14 +521,34 @@ def make_default_scalar(operator_descriptor, fmm_interface, domain, dual_to_rang
 
     singular_part = operator_descriptor.singular_part.weak_form().to_sparse()
 
-    source_normals = get_normals(domain, npoints)
-    target_normals = get_normals(dual_to_range, npoints)
+    if "adjoint_double_layer" in operator_descriptor.identifier:
+        target_normals = get_normals(dual_to_range, npoints)
+    elif "double_layer" in operator_descriptor.identifier:
+        source_normals = get_normals(domain, npoints)
 
     def evaluate_single_layer(x):
         """Actually evaluate single layer."""
         x_transformed = source_map @ x
-        fmm_res = fmm_interface.evaluate(x_transformed)[:, 0]
+        fmm_res = _potential_values(fmm_interface, x_transformed)
         return target_map @ fmm_res + singular_part @ x
+
+    if (getattr(fmm_interface, "batch_size", 1) > 1
+            and getattr(fmm_interface, "_batch_into", None) is not None):
+        def apply_columns(x, adjoint=False):
+            # Bound quadrature-sized work arrays even for a large block of probes.
+            width = fmm_interface.batch_size
+            out = _np.empty((target_map.shape[0], x.shape[1]),
+                            dtype=_np.result_type(x.dtype, singular_part.dtype, _np.float64))
+            for begin in range(0, x.shape[1], width):
+                sl = slice(begin, begin+width)
+                block = x[:, sl].conj() if adjoint else x[:, sl]
+                projected = (source_map @ block).T
+                values = fmm_interface.evaluate_batch(projected)
+                result = target_map @ values.T + singular_part @ block
+                out[:, sl] = result.conj() if adjoint else result
+            return out
+
+        evaluate_single_layer.batch = apply_columns
 
     def evaluate_adjoint_double_layer(x):
         """Actually evaluate adjoint double layer."""
@@ -542,12 +595,7 @@ def get_normals(space, npoints):
         return normals
 
     grid = space.grid
-    number_of_elements = grid.number_of_elements
-
-    normals = np.empty((npoints * number_of_elements, 3), dtype="float64")
-    for element in range(number_of_elements):
-        for n in range(npoints):
-            normals[npoints * element + n, :] = grid.normals[element] * space.normal_multipliers[element]
+    normals = np.repeat(grid.normals * space.normal_multipliers[:, None], npoints, axis=0)
     _NORMALS_CACHE[key] = normals
     return normals
 
@@ -915,7 +963,7 @@ def make_default_scalar_potential(operator_descriptor, fmm_interface, space, par
 
     def evaluate_single_layer(x):
         """Evaluate the single-layer operator."""
-        return fmm_interface.evaluate(source_map @ x)[:, 0][None, :]
+        return _potential_values(fmm_interface, source_map @ x)[None, :]
 
     def evaluate_double_layer(x):
         """Evaluate the double-layer operator."""

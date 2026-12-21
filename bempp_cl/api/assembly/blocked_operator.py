@@ -551,6 +551,23 @@ class GeneralizedDiscreteBlockedOperator(_DiscreteOperatorBase):
         return output
 
 
+    def _rmatmat(self, other):
+        # Generalized block rows may use different column partitions.
+        out = _np.zeros((self.shape[1], other.shape[1]), dtype=_np.result_type(self.dtype, other.dtype))
+        start = 0
+        for row in self._operators:
+            values = other[start:start+row[0].shape[0]]
+            offset = 0
+            for op in row:
+                out[offset:offset+op.shape[1]] += op.H @ values
+                offset += op.shape[1]
+            start += row[0].shape[0]
+        return out
+
+    def _rmatvec(self, x):
+        return self._rmatmat(x.reshape(-1, 1)).ravel()
+
+
 class BlockedDiscreteOperator(_DiscreteOperatorBase):
     """Implementation of a discrete blocked boundary operator."""
 
@@ -692,12 +709,12 @@ class BlockedDiscreteOperator(_DiscreteOperatorBase):
         return _np.vstack(rows)
 
     def _transpose(self):
-        """Implement the transpose."""
-        raise NotImplementedError()
+        """Transpose the block layout and each constituent operator."""
+        return BlockedDiscreteOperator([[op.T for op in row] for row in self._operators.T])
 
     def _adjoint(self):
-        """Implement the adjoint."""
-        raise NotImplementedError()
+        """Conjugate-transpose the block layout and each constituent operator."""
+        return BlockedDiscreteOperator([[op.H for op in row] for row in self._operators.T])
 
     row_dimensions = property(_get_row_dimensions)
     column_dimensions = property(_get_column_dimensions)

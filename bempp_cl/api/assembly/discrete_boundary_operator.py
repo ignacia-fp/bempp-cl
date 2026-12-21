@@ -82,6 +82,14 @@ class _ScaledDiscreteOperator(_DiscreteOperatorBase):
         """Matvec."""
         return self._alpha * (self._op @ x)
 
+    # Keep matrix inputs together through the composition for batched kernels.
+    _matmat = _matvec
+
+    def _rmatvec(self, x):
+        return _np.conjugate(self._alpha) * (self._op.H @ x)
+
+    _rmatmat = _rmatvec
+
     def to_dense(self):
         """Return dense matrix."""
         return self._alpha * self._op.to_dense()
@@ -109,6 +117,14 @@ class _SumDiscreteOperator(_DiscreteOperatorBase):
     def _matvec(self, x):
         """Evaluate matvec."""
         return self._op1 @ x + self._op2 @ x
+
+    # Keep matrix inputs together through the composition for batched kernels.
+    _matmat = _matvec
+
+    def _rmatvec(self, x):
+        return self._op1.H @ x + self._op2.H @ x
+
+    _rmatmat = _rmatvec
 
     def to_dense(self):
         """Return dense matrix."""
@@ -138,6 +154,14 @@ class _ProductDiscreteOperator(_DiscreteOperatorBase):
         """Evaluate matvec."""
         return self._op1 @ (self._op2 @ x)
 
+    # Keep matrix inputs together through the composition for batched kernels.
+    _matmat = _matvec
+
+    def _rmatvec(self, x):
+        return self._op2.H @ (self._op1.H @ x)
+
+    _rmatmat = _rmatvec
+
     def to_dense(self):
         """Return dense matrix."""
         return self._op1.to_dense() @ self._op2.to_dense()
@@ -145,6 +169,25 @@ class _ProductDiscreteOperator(_DiscreteOperatorBase):
     def to_sparse(self):
         """Return sparse matrix if operator is sparse."""
         return self._op1.to_sparse() @ self._op2.to_sparse()
+
+
+def _dense_in_blocks(operator):
+    """Limit transient storage when materialising a matrix-free operator."""
+    m, n = operator.shape
+    if not n:
+        return _np.empty((m, n), dtype=operator.dtype)
+    width = min(n, 32, max(1, 2**20 // max(m, n)))
+    unit = _np.zeros((n, width), dtype=_np.float64, order="F")
+    for start in range(0, n, width):
+        count = min(width, n-start)
+        columns = _np.arange(count)
+        unit[start+columns, columns] = 1
+        block = operator @ unit[:, :count]
+        if start == 0:
+            result = _np.empty((m, n), dtype=block.dtype)
+        result[:, start:start+count] = block
+        unit[start+columns, columns] = 0
+    return result
 
 
 class GenericDiscreteBoundaryOperator(_DiscreteOperatorBase):
@@ -158,19 +201,35 @@ class GenericDiscreteBoundaryOperator(_DiscreteOperatorBase):
 
     def _matvec(self, x):
         """Mutliply the operator by a vector."""
-        if self._is_complex:
+        if self._is_complex or getattr(self._evaluator, "supports_complex_charges", False):
             return self._evaluator.matvec(x)
         if _np.iscomplexobj(x):
             return self._evaluator.matvec(_np.real(x)) + 1j * self._evaluator.matvec(_np.imag(x))
         else:
             return self._evaluator.matvec(x)
 
+    def _matmat(self, x):
+        apply = getattr(self._evaluator, "apply_columns", None)
+        if apply is None or x.shape[1] == 1:
+            return super()._matmat(x)
+        if _np.iscomplexobj(x) and not (self._is_complex or getattr(self._evaluator, "supports_complex_charges", False)):
+            return apply(x.real) + 1j * apply(x.imag)
+        return apply(x)
+
+    def _rmatmat(self, x):
+        apply = getattr(self._evaluator, "apply_adjoint_columns", None)
+        if apply is None or x.shape[1] == 1:
+            return super()._rmatmat(x)
+        if _np.iscomplexobj(x) and not (self._is_complex or getattr(self._evaluator, "supports_complex_charges", False)):
+            return apply(x.real) + 1j * apply(x.imag)
+        return apply(x)
+
     def _rmatvec(self, x):
         """Multiply by the Hermitian adjoint when the evaluator supports it."""
         if not hasattr(self._evaluator, "rmatvec"):
             return super()._rmatvec(x)
 
-        if self._is_complex:
+        if self._is_complex or getattr(self._evaluator, "supports_complex_charges", False):
             return self._evaluator.rmatvec(x)
         if _np.iscomplexobj(x):
             return self._evaluator.rmatvec(_np.real(x)) + 1j * self._evaluator.rmatvec(_np.imag(x))
@@ -179,7 +238,7 @@ class GenericDiscreteBoundaryOperator(_DiscreteOperatorBase):
 
     def to_dense(self):
         """Return dense matrix."""
-        return self @ _np.eye(self.shape[1])
+        return _dense_in_blocks(self)
 
     def to_sparse(self):
         """Return sparse matrix if operator is sparse."""
@@ -203,11 +262,11 @@ class DenseDiscreteBoundaryOperator(_DiscreteOperatorBase):
 
     def _matmat(self, x):
         """Multiply the operator by a matrix or operator."""
-        if _np.iscomplexobj(x) and not _np.iscomplexobj(self.to_dense()):
-            return self.to_dense().dot(_np.real(x).astype(self.dtype)) + 1j * self.to_dense().dot(
-                _np.imag(x).astype(self.dtype)
+        if _np.iscomplexobj(x) and not _np.iscomplexobj(self._impl):
+            return self._impl.dot(x.real.astype(self.dtype, copy=False)) + 1j * self._impl.dot(
+                x.imag.astype(self.dtype, copy=False)
             )
-        return self.to_dense().dot(x.astype(self.dtype))
+        return self._impl.dot(x.astype(self.dtype, copy=False))
 
     def __add__(self, other):
         """Add two operators."""
@@ -457,10 +516,14 @@ class InverseSparseDiscreteBoundaryOperator(_DiscreteOperatorBase):
         """Implemententation of matvec."""
         return self._solver.solve(vec)
 
+    def _rmatvec(self, x):
+        return self._solver.solve(x, adjoint=True)
+
+    _rmatmat = _rmatvec
+
     def to_dense(self):
         """Return dense matrix."""
-        eye = _np.eye(self.shape[1])
-        return self @ eye
+        return _dense_in_blocks(self)
 
     def to_sparse(self):
         """Return sparse matrix if operator is sparse."""
@@ -490,6 +553,11 @@ class ZeroDiscreteBoundaryOperator(_DiscreteOperatorBase):
     def _matmat(self, x):
         """Multiply operator by a matrix."""
         return _np.zeros((self.shape[0], x.shape[1]), dtype="float64")
+
+    def _adjoint(self):
+        return ZeroDiscreteBoundaryOperator(self.shape[1], self.shape[0])
+
+    _transpose = _adjoint
 
     def to_dense(self):
         """Return dense matrix."""
@@ -611,6 +679,15 @@ class _Solver(object):  # pylint: disable=too-few-public-methods
         self._shape = (mat.shape[1], mat.shape[0])
         self._dtype = mat.dtype
 
+        # DP0 mass matrices are diagonal. Avoid both symbolic and numeric LU.
+        self._diagonal = None
+        if (mat.shape[0] == mat.shape[1] == mat.nnz and mat.shape[0] > 0
+                and mat.dtype.kind in "fc"):
+            diagonal = mat.diagonal()
+            if _np.all(diagonal != 0) and _np.all(_np.isfinite(diagonal)):
+                self._diagonal = diagonal
+                return
+
         use_mkl_pardiso = False
 
         # pylint: disable=bare-except
@@ -624,12 +701,25 @@ class _Solver(object):  # pylint: disable=too-few-public-methods
             use_mkl_pardiso = True
         except:  # noqa: E722
             solver_interface = splu
-            actual_mat = mat
+            actual_mat = mat.tocsc()
 
         if mat.shape[0] == mat.shape[1]:
             # Square matrix case
             solver = solver_interface(actual_mat)
             self._solve_fun = solver.solve
+            if use_mkl_pardiso:
+                # PardisoInterface has no transposed solve argument.
+                adjoint_solver = None
+
+                def solve_adjoint(x):
+                    nonlocal adjoint_solver
+                    if adjoint_solver is None:
+                        adjoint_solver = solver_interface(actual_mat.conjugate().T.tocsr())
+                    return adjoint_solver.solve(x)
+
+                self._solve_adjoint = solve_adjoint
+            else:
+                self._solve_adjoint = lambda x: solver.solve(x, trans="H")
         elif mat.shape[0] > mat.shape[1]:
             # Thin matrix case
             mat_hermitian = actual_mat.conjugate().transpose()
@@ -638,6 +728,7 @@ class _Solver(object):  # pylint: disable=too-few-public-methods
             else:
                 solver = solver_interface((mat_hermitian * mat).tocsc())
             self._solve_fun = lambda x: solver.solve(mat_hermitian * x)
+            self._solve_adjoint = lambda x: actual_mat @ solver.solve(x)
         else:
             # Thick matrix case
 
@@ -647,14 +738,20 @@ class _Solver(object):  # pylint: disable=too-few-public-methods
             else:
                 solver = solver_interface((mat * mat_hermitian).tocsc())
             self._solve_fun = lambda x: mat_hermitian * solver.solve(x)
+            self._solve_adjoint = lambda x: solver.solve(actual_mat @ x)
 
     @_timeit
-    def solve(self, rhs):
+    def solve(self, rhs, adjoint=False):
         """Solve with right-hand side mat."""
-        if self._dtype == "float64" and _np.iscomplexobj(rhs):
-            return self.solve(_np.real(rhs)) + 1j * self.solve(_np.imag(rhs))
+        if self._diagonal is not None:
+            diagonal = self._diagonal if rhs.ndim == 1 else self._diagonal[:, None]
+            return rhs / (diagonal.conj() if adjoint else diagonal)
 
-        return self._solve_fun(rhs)
+        if self._dtype.kind == "f" and _np.iscomplexobj(rhs):
+            return self.solve(rhs.real, adjoint) + 1j * self.solve(rhs.imag, adjoint)
+
+        solve = self._solve_adjoint if adjoint else self._solve_fun
+        return solve(rhs)
 
     @property
     def shape(self):

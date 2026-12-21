@@ -151,37 +151,24 @@ def dual1_function_space(
 
     coarse_space = p0_discontinuous_function_space(grid, support_elements, segments, swapped_normals)
 
-    coarse_support = _np.zeros(grid.number_of_elements, dtype=_np.bool_)
-    coarse_support[coarse_space.support_elements] = True
-
-    for global_dof_index in range(coarse_space.global_dof_count):
-        local_dofs = coarse_space.global2local[global_dof_index]
-        element_index = local_dofs[0][0]
-
-        for e in range(3):
-            edge = coarse_space.grid.element_edges[e][element_index]
-            for neighbour in coarse_space.grid.edge_neighbors[edge]:
-                if not truncate_at_segment_edge:
-                    coarse_support[neighbour] = True
-        for v in range(3):
-            vertex = coarse_space.grid.elements[v][element_index]
-            start = coarse_space.grid.vertex_neighbors.indexptr[vertex]
-            end = coarse_space.grid.vertex_neighbors.indexptr[vertex + 1]
-            neighbours = coarse_space.grid.vertex_neighbors.indices[start:end]
-            for neighbour in neighbours:
-                if not truncate_at_segment_edge:
-                    coarse_support[neighbour] = True
+    coarse_support = coarse_space.support.copy()
+    if not truncate_at_segment_edge and not coarse_support.all():
+        # Vertex neighbours include the edge neighbours.
+        vertices = _np.unique(grid.elements[:, coarse_space.support_elements])
+        neighbours = grid.vertex_neighbors
+        for v in vertices:
+            start, end = neighbours.indexptr[v:v+2]
+            coarse_support[neighbours.indices[start:end]] = True
 
     bary_grid = grid.barycentric_refinement
-    support_elements = [i for i, j in enumerate(coarse_support) if j]
-    coarse_elements = _np.array(support_elements, dtype=_np.uint32)
-    bary_support_elements = 6 * _np.repeat(coarse_elements, 6) + _np.tile(_np.arange(6), len(support_elements))
+    coarse_elements = _np.flatnonzero(coarse_support)
+    bary_support_elements = 6 * _np.repeat(coarse_elements, 6) + _np.tile(_np.arange(6), len(coarse_elements))
 
     bary_space = p1_continuous_function_space(
         bary_grid,
         support_elements=bary_support_elements,
         include_boundary_dofs=True,
-        truncate_at_segment_edge=False,
+        truncate_at_segment_edge=truncate_at_segment_edge,
     )
 
     edge_slots = ([1, 5], [13, 17], [7, 11])

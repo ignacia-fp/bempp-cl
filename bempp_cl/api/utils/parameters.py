@@ -37,6 +37,7 @@ class _Fmm(object):
         self.expansion_order = 5
         self.depth = 4
         self.ncrit = 400
+        self.kifmm_prune_empty = False
         self.near_field_representation = "evaluate"
         self.debug = False
         self.dense_evaluation = False
