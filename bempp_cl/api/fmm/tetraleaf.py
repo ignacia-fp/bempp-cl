@@ -27,7 +27,10 @@ def _load_library():
     path = os.environ.get("BEMPP_TETRALEAF_LIBRARY") or find_library("bempp_tetraleaf")
     if not path:
         raise OSError("Set BEMPP_TETRALEAF_LIBRARY to the native Tetraleaf bridge.")
-    lib = ct.CDLL(path)
+    # Publish the bridge's MPI dependency before mpi4py initializes it.
+    # MPI interposers on some HPC systems resolve the real MPI entry points
+    # through the global dynamic linker namespace.
+    lib = ct.CDLL(path, mode=ct.RTLD_GLOBAL)
     lib.bempp_tetraleaf_create.argtypes = [
         ct.c_int, ct.c_double, ct.c_double, ct.c_double, ct.c_size_t, ct.c_size_t,
         ct.c_size_t, ct.c_int, ct.c_bool, ct.c_bool, ct.c_size_t, ct.c_void_p, ct.c_size_t,
@@ -87,6 +90,9 @@ class TetraleafInterface(KifmmInterface):
                  native_precision="double", values_only=False, *,
                  tolerance=None, laplace_degree=None, leaf_size=0,
                  threads=None, tetraleaf_precision=None, batch_size=None):
+        # Load the MPI-linked bridge first so external MPI interposers can
+        # resolve their underlying MPI symbols during mpi4py initialization.
+        self._lib = _load_library()
         # mpi4py owns initialization and finalization. The native bridge uses
         # MPI_COMM_SELF, so standard Bempp sessions remain independent.
         from mpi4py import MPI
@@ -98,7 +104,6 @@ class TetraleafInterface(KifmmInterface):
             atexit.register(_close_sessions)
             _cleanup_registered = True
         self._mpi = MPI
-        self._lib = _load_library()
         self._apply_lock = Lock()
         self._handles = {}
         self._batch_handle = None
