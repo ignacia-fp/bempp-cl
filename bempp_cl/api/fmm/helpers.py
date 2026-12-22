@@ -177,7 +177,17 @@ def get_local_interaction_operator(
         )
         return aslinearoperator(csr_matrix((data, indices, indexptr), shape=(rows, cols)))
 
-    elif GLOBAL_PARAMETERS.fmm.near_field_representation == "evaluate":
+    elif GLOBAL_PARAMETERS.fmm.near_field_representation == "cached" and dtype == _np.dtype("float64"):
+        evaluator = get_cached_local_interaction_evaluator(
+            grid.data(precision), local_points.astype(dtype), kernel,
+            _np.array(kernel_parameters, dtype=dtype), result_type,
+        )
+        operator = LinearOperator(shape=(rows, cols), matvec=evaluator, dtype=result_type)
+        operator.evaluate_values = evaluator.evaluate_values
+        operator.evaluate_batch = evaluator.evaluate_batch
+        return operator
+
+    elif GLOBAL_PARAMETERS.fmm.near_field_representation in ("evaluate", "cached"):
         if device_interface is None:
             device_interface = bempp_cl.api.DEFAULT_DEVICE_INTERFACE
         if device_interface == "numba":
@@ -283,11 +293,13 @@ def _helmholtz_radial(r, options):
 
 
 @_numba.njit(parallel=True, fastmath=True, error_model="numpy")
-def _apply_near_field(points, neighbours, indptr, charges, radial, options, result_type):
+def _apply_near_field(points, neighbours, indptr, charges, radial, options, result_type, target_start=0, target_stop=-1):
     """Accumulate potentials and gradients without forming local interaction matrices."""
     n = points.shape[2]
-    result = _np.empty(4 * points.shape[0] * n, dtype=result_type)
-    for t in _numba.prange(points.shape[0]):
+    if target_stop < 0:
+        target_stop = points.shape[0]
+    result = _np.empty(4 * (target_stop - target_start) * n, dtype=result_type)
+    for t in _numba.prange(target_start, target_stop):
         for i in range(n):
             potential = gx = gy = gz = result_type.type(0)
             for index in range(indptr[t], indptr[t+1]):
@@ -306,7 +318,7 @@ def _apply_near_field(points, neighbours, indptr, charges, radial, options, resu
                     gx += dx * factor
                     gy += dy * factor
                     gz += dz * factor
-            offset = 4 * (t*n + i)
+            offset = 4 * ((t-target_start)*n + i)
             result[offset] = potential
             result[offset+1] = gx
             result[offset+2] = gy
@@ -315,11 +327,13 @@ def _apply_near_field(points, neighbours, indptr, charges, radial, options, resu
 
 
 @_numba.njit(parallel=True, fastmath=True, error_model="numpy")
-def _apply_near_values(points, neighbours, indptr, charges, radial, options, result_type):
+def _apply_near_values(points, neighbours, indptr, charges, radial, options, result_type, target_start=0, target_stop=-1):
     """Accumulate only potentials. Inlining drops the unused radial derivative."""
     n = points.shape[2]
-    result = _np.empty(points.shape[0] * n, dtype=result_type)
-    for t in _numba.prange(points.shape[0]):
+    if target_stop < 0:
+        target_stop = points.shape[0]
+    result = _np.empty((target_stop - target_start) * n, dtype=result_type)
+    for t in _numba.prange(target_start, target_stop):
         for i in range(n):
             potential = result_type.type(0)
             for index in range(indptr[t], indptr[t+1]):
@@ -332,7 +346,7 @@ def _apply_near_values(points, neighbours, indptr, charges, radial, options, res
                     if r2 != 0.0:
                         value, _ = radial(_np.sqrt(r2), options)
                         potential += value * charges[s*n+j]
-            result[t*n+i] = potential
+            result[(t-target_start)*n+i] = potential
     return result
 
 
@@ -357,6 +371,119 @@ def _apply_near_batch(points, neighbours, indptr, charges, radial, options, resu
                         value, _ = radial(_np.sqrt(r2), options)
                         for col in range(width):
                             sums[col] += value * charges[col, s*n+j]
+            for col in range(width):
+                result[col, t*n+i] = sums[col]
+    return result
+
+
+def get_cached_local_interaction_evaluator(grid_data, local_points, kernel, options, result_type):
+    """Cache the two radial coefficients per point pair, without CSR indices or four fields."""
+    radial = {laplace_kernel: _laplace_radial, helmholtz_kernel: _helmholtz_radial,
+              modified_helmholtz_kernel: _modified_helmholtz_radial}[kernel]
+    points = precompute_local_interaction_global_points(grid_data, local_points)
+    indptr = grid_data.element_neighbor_indexptr
+    neighbours = grid_data.element_neighbor_indices.copy()
+    for i in range(len(indptr) - 1):
+        neighbours[indptr[i]:indptr[i+1]].sort()
+    # Radial coefficients are symmetric under swapping source/target points.
+    # Use one dense block per unordered neighbouring element pair.
+    targets = _np.repeat(_np.arange(len(indptr)-1, dtype=_np.uint64), _np.diff(indptr))
+    sources = neighbours.astype(_np.uint64)
+    stride = _np.uint64(len(indptr)-1)
+    keys = _np.minimum(targets, sources)*stride + _np.maximum(targets, sources)
+    unique, block_ids = _np.unique(keys, return_inverse=True)
+    reversed_blocks = targets > sources
+    values, factors = _cache_near_radial(points, unique//stride, unique%stride, radial, options, result_type)
+
+    def evaluate(charges):
+        charges = charges.ravel()
+        dtype = _np.result_type(result_type, charges.dtype)
+        return _apply_cached_near_field(points, neighbours, indptr, charges, values, factors, block_ids, reversed_blocks, dtype)
+
+    def evaluate_values(charges):
+        charges = charges.ravel()
+        dtype = _np.result_type(result_type, charges.dtype)
+        return _apply_cached_near_batch(neighbours, indptr, charges.reshape(1, -1), values, block_ids, reversed_blocks, dtype)[0]
+
+    def evaluate_batch(charges):
+        dtype = _np.result_type(result_type, charges.dtype)
+        return _apply_cached_near_batch(neighbours, indptr, charges, values, block_ids, reversed_blocks, dtype)
+
+    evaluate.evaluate_values = evaluate_values
+    evaluate.evaluate_batch = evaluate_batch
+    return evaluate
+
+
+@_numba.njit(parallel=True, fastmath=True, error_model="numpy")
+def _cache_near_radial(points, targets, sources, radial, options, result_type):
+    n = points.shape[2]
+    values = _np.empty((len(targets), n, n), dtype=result_type)
+    factors = _np.empty_like(values)
+    for index in _numba.prange(len(targets)):
+        t, s = targets[index], sources[index]
+        for i in range(n):
+            for j in range(n):
+                dx = points[t, 0, i] - points[s, 0, j]
+                dy = points[t, 1, i] - points[s, 1, j]
+                dz = points[t, 2, i] - points[s, 2, j]
+                r2 = dx*dx + dy*dy + dz*dz
+                if r2 == 0.0:
+                    values[index, i, j] = 0
+                    factors[index, i, j] = 0
+                else:
+                    value, derivative = radial(_np.sqrt(r2), options)
+                    values[index, i, j] = value
+                    factors[index, i, j] = derivative / r2
+    return values, factors
+
+
+@_numba.njit(parallel=True, fastmath=True, error_model="numpy")
+def _apply_cached_near_field(points, neighbours, indptr, charges, values, factors, block_ids, reversed_blocks, result_type):
+    n = points.shape[2]
+    result = _np.empty(4 * points.shape[0] * n, dtype=result_type)
+    for t in _numba.prange(points.shape[0]):
+        for i in range(n):
+            potential = gx = gy = gz = result_type.type(0)
+            for index in range(indptr[t], indptr[t+1]):
+                s = neighbours[index]
+                value_block = values[block_ids[index]]
+                factor_block = factors[block_ids[index]]
+                if reversed_blocks[index]:
+                    value_block = value_block.T
+                    factor_block = factor_block.T
+                for j in range(n):
+                    charge = charges[s*n+j]
+                    potential += value_block[i, j] * charge
+                    factor = factor_block[i, j] * charge
+                    gx += (points[t, 0, i] - points[s, 0, j]) * factor
+                    gy += (points[t, 1, i] - points[s, 1, j]) * factor
+                    gz += (points[t, 2, i] - points[s, 2, j]) * factor
+            offset = 4 * (t*n + i)
+            result[offset] = potential
+            result[offset+1] = gx
+            result[offset+2] = gy
+            result[offset+3] = gz
+    return result
+
+
+@_numba.njit(parallel=True, fastmath=True, error_model="numpy")
+def _apply_cached_near_batch(neighbours, indptr, charges, values, block_ids, reversed_blocks, result_type):
+    n = values.shape[1]
+    width = charges.shape[0]
+    result = _np.empty((width, (len(indptr)-1) * n), dtype=result_type)
+    for t in _numba.prange(len(indptr)-1):
+        sums = _np.empty(width, dtype=result_type)
+        for i in range(n):
+            sums.fill(0)
+            for index in range(indptr[t], indptr[t+1]):
+                s = neighbours[index]
+                value_block = values[block_ids[index]]
+                if reversed_blocks[index]:
+                    value_block = value_block.T
+                for j in range(n):
+                    value = value_block[i, j]
+                    for col in range(width):
+                        sums[col] += value * charges[col, s*n+j]
             for col in range(width):
                 result[col, t*n+i] = sums[col]
     return result

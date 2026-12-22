@@ -467,16 +467,33 @@ class KifmmInterface(object):
         """Evaluate the potential and its three target derivatives."""
         if self._values_only:
             raise ValueError("This KiFMM session has no gradient storage.")
+        if self._mode == "laplace" and _np.iscomplexobj(vec):
+            vec = _np.asarray(vec)
+            return (self.evaluate(vec.real, apply_singular_correction)
+                    + 1j * self.evaluate(vec.imag, apply_singular_correction))
         return self._evaluate(vec, apply_singular_correction, False)
 
     def evaluate_values(self, vec, apply_singular_correction=True):
         """Evaluate only the potential, reusing the gradient-capable tree."""
         import bempp_cl.api
 
+        if self._mode == "laplace" and _np.iscomplexobj(vec):
+            vec = _np.asarray(vec)
+            return (self.evaluate_values(vec.real, apply_singular_correction)
+                    + 1j * self.evaluate_values(vec.imag, apply_singular_correction))
         settings = bempp_cl.api.GLOBAL_PARAMETERS.fmm
         if self._apply_into is None or settings.dense_evaluation or settings.debug:
             return self.evaluate(vec, apply_singular_correction)[:, 0]
         return self._evaluate(vec, apply_singular_correction, True)[:, 0]
+
+    def _evaluate_sequential_batch(self, vectors, apply_singular_correction):
+        """Fill the output one density at a time without stacking temporary results."""
+        first = self.evaluate_values(vectors[0], apply_singular_correction)
+        result = _np.empty((len(vectors), first.size), dtype=first.dtype)
+        result[0] = first
+        for i in range(1, len(vectors)):
+            result[i] = self.evaluate_values(vectors[i], apply_singular_correction)
+        return result
 
     def evaluate_batch(self, vectors, apply_singular_correction=True):
         """Evaluate a row per density while sharing the tree and kernel evaluations."""
@@ -489,9 +506,21 @@ class KifmmInterface(object):
             return (self.evaluate_batch(vectors.real, apply_singular_correction)
                     + 1j * self.evaluate_batch(vectors.imag, apply_singular_correction))
         settings = bempp_cl.api.GLOBAL_PARAMETERS.fmm
-        if (self._batch_into is None or self.batch_size == 1 or settings.dense_evaluation
-                or settings.debug or len(vectors) == 1):
-            return _np.stack([self.evaluate_values(v, apply_singular_correction) for v in vectors])
+        if settings.dense_evaluation or settings.debug or len(vectors) == 1:
+            return self._evaluate_sequential_batch(vectors, apply_singular_correction)
+        if self._batch_into is None or self.batch_size == 1:
+            # Even when the native FMM must process one density at a time,
+            # the near-field correction can share radial kernel evaluations.
+            correct = getattr(self._singular_correction, "evaluate_batch", None)
+            if apply_singular_correction and correct is not None:
+                charges = _np.require(vectors, dtype=self._charge_dtype, requirements=["C", "A"])
+                result = self._evaluate_sequential_batch(vectors, False)
+                correction = correct(charges)
+                if self._mode == "modified_helmholtz" and not _np.iscomplexobj(vectors):
+                    correction = correction.real
+                result -= correction
+                return result
+            return self._evaluate_sequential_batch(vectors, apply_singular_correction)
         charges = _np.require(vectors, dtype=self._charge_dtype, requirements=["C", "A"])
         result = _np.empty((len(vectors), self.number_of_target_points), dtype=self._potential_dtype)
         for i in range(0, len(vectors), self.batch_size):

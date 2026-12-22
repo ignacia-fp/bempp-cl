@@ -49,18 +49,27 @@ class DistributedHelmholtzSession:
 
     def evaluate(self, charges):
         """Return corrected point potentials and gradients in global point order."""
+        return self._evaluate(charges, values_only=False)
+
+    def evaluate_values(self, charges):
+        """Collect only corrected potentials for scalar density evaluations."""
+        return self._evaluate(charges, values_only=True)
+
+    def _evaluate(self, charges, values_only):
         local = np.ascontiguousarray(charges[self.owned], dtype=np.complex128)
         status = self._apply(self._handle, local.ctypes.data, len(local))
         if self.comm.allreduce(status):
             raise RuntimeError("MPI Helmholtz evaluation failed.")
         ids, values = ct.c_void_p(), ct.c_void_p()
         count = self._result(self._handle, ct.byref(ids), ct.byref(values))
-        partial = np.zeros((self.count, 4), dtype=np.complex128)
+        partial = np.zeros(self.count if values_only else (self.count, 4), dtype=np.complex128)
         if count:
             indices = np.ctypeslib.as_array((ct.c_size_t * count).from_address(ids.value))
             data = np.ctypeslib.as_array((ct.c_double * (8 * count)).from_address(values.value))
-            partial[indices] = data.view(np.complex128).reshape(-1, 4)
-        partial[self.correction_points] -= self.near(charges)
+            values = data.view(np.complex128).reshape(-1, 4)
+            partial[indices] = values[:, 0] if values_only else values
+        correction = self.near.evaluate_values(charges) if values_only else self.near(charges)
+        partial[self.correction_points] -= correction
         result = np.empty_like(partial)
         self.comm.Allreduce(partial, result)
         return result

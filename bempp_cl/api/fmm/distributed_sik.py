@@ -34,6 +34,7 @@ class DistributedSik:
             raise ValueError("DistributedSik requires double precision.")
         self._comm = comm
         self._global_cols = trial.global_dof_count
+        self._global_rows = test.global_dof_count
         self.trial_slice = _partition(self._global_cols, comm.size, comm.rank)
         self.test_slice = _partition(test.global_dof_count, comm.size, comm.rank)
         self._handle = None
@@ -93,8 +94,13 @@ class DistributedSik:
         if not self._handle:
             raise RuntimeError("DistributedSik is closed.")
         coefficients = np.concatenate(self._comm.allgather(local))
-        charges = self._source @ coefficients
-        local_charges = np.ascontiguousarray(charges[self._point_slice])
+        return self.matvec_global(coefficients)[self.test_slice]
+
+    def _point_action(self, charges):
+        """Evaluate the real, symmetric point kernel on all ranks."""
+        if not self._handle:
+            raise RuntimeError("DistributedSik is closed.")
+        local_charges = np.ascontiguousarray(charges[self._point_slice], dtype=np.complex128)
         status = self._apply(self._handle, local_charges.ctypes.data, len(local_charges))
         if self._comm.allreduce(status):
             raise RuntimeError("Distributed KiFMM evaluation failed.")
@@ -105,14 +111,35 @@ class DistributedSik:
             indices = np.ctypeslib.as_array((ct.c_size_t * count).from_address(ids.value))
             potentials = np.ctypeslib.as_array((ct.c_double * (2 * count)).from_address(values.value))
             partial[indices] = potentials.view(np.complex128)
-        partial[self._correction_points] -= self._near(charges)[:, 0]
+        partial[self._correction_points] -= self._near.evaluate_values(charges)
         total = np.empty_like(partial)
         self._comm.Allreduce(partial, total)
-        regular = self._target @ total
-        local_singular = self._singular @ coefficients
-        singular = np.empty_like(local_singular)
-        self._comm.Allreduce(local_singular, singular)
-        return (regular + singular)[self.test_slice]
+        return total
+
+    def _sum_singular(self, local):
+        total = np.empty_like(local)
+        self._comm.Allreduce(local, total)
+        return total
+
+    def matvec_global(self, coefficients):
+        """Collective weak action with replicated input and output coefficients."""
+        coefficients = np.asarray(coefficients, dtype=np.complex128).reshape(-1)
+        if self._comm.allreduce(int(coefficients.size != self._global_cols)):
+            raise ValueError("Global coefficient vector has the wrong size.")
+        if self._serial is not None:
+            return self._serial @ coefficients
+        regular = self._target @ self._point_action(self._source @ coefficients)
+        return regular + self._sum_singular(self._singular @ coefficients)
+
+    def rmatvec_global(self, coefficients):
+        """Collective adjoint using the same point session and transposed correction."""
+        coefficients = np.asarray(coefficients, dtype=np.complex128).reshape(-1)
+        if self._comm.allreduce(int(coefficients.size != self._global_rows)):
+            raise ValueError("Global adjoint coefficient vector has the wrong size.")
+        if self._serial is not None:
+            return self._serial.rmatvec(coefficients)
+        regular = self._source.T @ self._point_action(self._target.T @ coefficients)
+        return regular + self._sum_singular(self._singular.conjugate().T @ coefficients)
 
     def close(self):
         """Release the collective evaluator before MPI finalizes."""

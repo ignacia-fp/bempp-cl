@@ -128,30 +128,65 @@ def assemble_singular_part(
     else:
         result_type = get_type(precision).real
 
-    result = _np.zeros(
-        number_of_test_shape_functions * number_of_trial_shape_functions * len(test_elements),
-        dtype=result_type,
-    )
+    # The vertex-adjacent Duffy rule has an exact test/trial exchange
+    # permutation. The edge-adjacent rule does not, so retain both edge
+    # directions. Reuse only blocks of the same scalar symmetric operator
+    # when the reverse pair is also present in this assembly.
+    keep = None
+    omitted = None
+    reverse = None
+    nt, nr = number_of_test_shape_functions, number_of_trial_shape_functions
+    symmetric = (domain.id == dual_to_range.id and nt == nr and
+                 operator_descriptor.identifier in (
+                     "laplace_hypersingular_boundary", "helmholtz_hypersingular_boundary",
+                     "modified_helmholtz_hypersingular_boundary", "laplace_single_layer_boundary",
+                     "helmholtz_single_layer_boundary", "modified_helmholtz_single_layer_boundary",
+                 ))
+    if symmetric and rule.index_count["vertex_adjacent"]:
+        first = rule.index_count["coincident"] + rule.index_count["edge_adjacent"]
+        vertex = _np.arange(first, len(test_elements))
+        canonical = vertex[test_elements[vertex] < trial_elements[vertex]]
+        candidates = vertex[test_elements[vertex] > trial_elements[vertex]]
+        if len(canonical) and len(candidates):
+            stride = _np.uint64(grid.number_of_elements)
+            keys = test_elements[canonical].astype(_np.uint64)*stride + trial_elements[canonical]
+            order = _np.argsort(keys)
+            keys = keys[order]
+            lookup = trial_elements[candidates].astype(_np.uint64)*stride + test_elements[candidates]
+            positions = _np.searchsorted(keys, lookup)
+            valid = positions < len(keys)
+            valid[valid] &= keys[positions[valid]] == lookup[valid]
+            omitted = candidates[valid]
+            if len(omitted):
+                reverse = canonical[order[positions[valid]]]
+                keep = _np.ones(len(test_elements), dtype=bool)
+                keep[omitted] = False
+
+    if keep is None:
+        assembly_args = (test_elements, trial_elements, test_offsets, trial_offsets,
+                         weights_offsets, number_of_quad_points)
+        count = len(test_elements)
+    else:
+        assembly_args = tuple(array[keep] for array in (test_elements, trial_elements, test_offsets,
+                              trial_offsets, weights_offsets, number_of_quad_points))
+        count = int(keep.sum())
+    result = _np.zeros(nt * nr * count, dtype=result_type)
 
     with bempp_cl.api.Timer(message=(f"Singular assembler:{operator_descriptor.identifier}:{device_interface}")):
         singular_assembler_dispatcher(
-            device_interface,
-            operator_descriptor,
-            grid,
-            domain,
-            dual_to_range,
-            test_points,
-            trial_points,
-            quad_weights,
-            test_elements,
-            trial_elements,
-            test_offsets,
-            trial_offsets,
-            weights_offsets,
-            number_of_quad_points,
-            kernel_options,
-            result,
+            device_interface, operator_descriptor, grid, domain, dual_to_range,
+            test_points, trial_points, quad_weights, *assembly_args, kernel_options, result,
         )
+
+    if keep is not None:
+        full = _np.empty((len(test_elements), nt, nr), dtype=result_type)
+        full[keep] = result.reshape(-1, nt, nr)
+        del result
+        # Chunk the reconstruction to bound transient block-indexing storage.
+        for first in range(0, len(omitted), 4096):
+            sl = slice(first, first+4096)
+            full[omitted[sl]] = full[reverse[sl]].transpose(0, 2, 1)
+        result = full.ravel()
 
     if number_of_test_shape_functions == number_of_trial_shape_functions == 1:
         return test_elements, trial_elements, result

@@ -6,9 +6,10 @@ import numpy as np
 from scipy.sparse.linalg import LinearOperator
 
 from .helpers import (
-    helmholtz_kernel,
-    modified_helmholtz_kernel,
-    numba_evaluate_local_interactions,
+    _apply_near_field,
+    _apply_near_values,
+    _helmholtz_radial,
+    _modified_helmholtz_radial,
     precompute_local_interaction_global_points,
 )
 
@@ -23,21 +24,24 @@ def near_correction(comm, grid, local_points, kernel, options):
     points = slice(owned.start * nquad, owned.stop * nquad)
     grid_data = grid.data("double")
     global_points = precompute_local_interaction_global_points(grid_data, local_points)
-    evaluate = helmholtz_kernel if kernel == "helmholtz" else modified_helmholtz_kernel
-    dtype = np.dtype("float64")
-    result_type = np.dtype("complex128") if kernel == "helmholtz" else dtype
+    radial = _helmholtz_radial if kernel == "helmholtz" else _modified_helmholtz_radial
+    kernel_dtype = np.dtype("complex128" if kernel == "helmholtz" else "float64")
+    neighbours = grid_data.element_neighbor_indices.copy()
+    indptr = grid_data.element_neighbor_indexptr
+    for i in range(len(indptr) - 1):
+        neighbours[indptr[i]:indptr[i+1]].sort()
 
     def apply(charges):
-        def local_action(values):
-            return numba_evaluate_local_interactions(
-                grid_data, global_points, values, evaluate, options, dtype, result_type,
-                owned.start, owned.stop,
-            ).reshape(-1, 4)
+        dtype = np.result_type(kernel_dtype, charges.dtype)
+        return _apply_near_field(global_points, neighbours, indptr, charges, radial,
+                                 options, dtype, owned.start, owned.stop).reshape(-1, 4)
 
-        if kernel == "modified_helmholtz":
-            return local_action(charges.real) + 1j * local_action(charges.imag)
-        return local_action(charges)
+    def evaluate_values(charges):
+        dtype = np.result_type(kernel_dtype, charges.dtype)
+        return _apply_near_values(global_points, neighbours, indptr, charges, radial,
+                                  options, dtype, owned.start, owned.stop)
 
+    apply.evaluate_values = evaluate_values
     return points, apply
 
 
@@ -62,6 +66,12 @@ def partitioned_singular_descriptor(comm, operator):
         comm.Allreduce(partial, total)
         return total
 
-    correction = LinearOperator(local.shape, matvec=apply, dtype=local.dtype)
+    def adjoint(values):
+        partial = local.conjugate().T @ values
+        total = np.empty_like(partial)
+        comm.Allreduce(partial, total)
+        return total
+
+    correction = LinearOperator(local.shape, matvec=apply, rmatvec=adjoint, dtype=local.dtype)
     weak = SimpleNamespace(to_sparse=lambda: correction)
     return operator.descriptor._replace(singular_part=SimpleNamespace(weak_form=lambda: weak))
