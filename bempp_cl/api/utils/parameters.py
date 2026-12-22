@@ -38,6 +38,12 @@ class _Fmm(object):
         self.depth = 4
         self.ncrit = 400
         self.kifmm_prune_empty = False
+        self.tetraleaf_tolerance = None
+        self.tetraleaf_laplace_degree = None
+        self.tetraleaf_leaf_size = 0
+        self.tetraleaf_threads = None
+        self.tetraleaf_precision = None
+        self.tetraleaf_batch_size = None
         self.near_field_representation = "evaluate"
         self.debug = False
         self.dense_evaluation = False

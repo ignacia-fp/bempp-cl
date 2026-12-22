@@ -104,8 +104,11 @@ def get_fmm_interface(domain, dual_to_range, mode, wavenumber, parameters=None, 
     parameters = bempp_cl.api.assign_parameters(parameters)
     backend = _resolve_backend(parameters, backend)
 
+    from bempp_cl.api.fmm.tetraleaf import tetraleaf_cache_key
+
     key = (
         backend,
+        tetraleaf_cache_key(parameters) if backend == "tetraleaf" else None,
         getattr(parameters.fmm, "kifmm_precision", "double"),
         domain.grid.id,
         dual_to_range.grid.id,
@@ -126,6 +129,8 @@ def get_fmm_interface(domain, dual_to_range, mode, wavenumber, parameters=None, 
             from bempp_cl.api.fmm.exafmm import ExafmmInterface as InterfaceClass
         elif backend == "kifmm":
             from bempp_cl.api.fmm.kifmm import KifmmInterface as InterfaceClass
+        elif backend == "tetraleaf":
+            from bempp_cl.api.fmm.tetraleaf import TetraleafInterface as InterfaceClass
         else:
             raise ValueError(f"Unknown FMM backend '{backend}'.")
 
@@ -154,7 +159,10 @@ def get_fmm_potential_interface(space, points, mode, wavenumber, parameters=None
     backend = _resolve_backend(parameters, backend)
     points_hash = hash(points.data.tobytes())
 
-    key = (backend, getattr(parameters.fmm, "kifmm_precision", "double"), space.grid.id, points_hash, mode, wavenumber, parameters.fmm.expansion_order,
+    from bempp_cl.api.fmm.tetraleaf import tetraleaf_cache_key
+
+    key = (backend, tetraleaf_cache_key(parameters) if backend == "tetraleaf" else None,
+           getattr(parameters.fmm, "kifmm_precision", "double"), space.grid.id, points_hash, mode, wavenumber, parameters.fmm.expansion_order,
            parameters.fmm.ncrit, parameters.quadrature.regular)
 
     interface = _FMM_POTENTIAL_CACHE.get(key, None)
@@ -164,6 +172,8 @@ def get_fmm_potential_interface(space, points, mode, wavenumber, parameters=None
             from bempp_cl.api.fmm.exafmm import ExafmmInterface as InterfaceClass
         elif backend == "kifmm":
             from bempp_cl.api.fmm.kifmm import KifmmInterface as InterfaceClass
+        elif backend == "tetraleaf":
+            from bempp_cl.api.fmm.tetraleaf import TetraleafInterface as InterfaceClass
         else:
             raise ValueError(f"Unknown FMM backend '{backend}'.")
 
@@ -177,7 +187,8 @@ def get_fmm_potential_interface(space, points, mode, wavenumber, parameters=None
             parameters.fmm.depth,
             parameters.fmm.expansion_order,
             parameters.fmm.ncrit,
-            **({"native_precision": getattr(parameters.fmm, "kifmm_precision", "double")} if backend == "kifmm" else {}),
+            **({"native_precision": getattr(parameters.fmm, "kifmm_precision", "double")} if backend in ("kifmm", "tetraleaf") else {}),
+            **(InterfaceClass._backend_options(parameters) if backend == "tetraleaf" else {}),
         )
         _FMM_POTENTIAL_CACHE[key] = interface
     else:
@@ -326,7 +337,7 @@ class FmmAssembler(_assembler.AssemblerBase):
         # The modified Helmholtz matrix is real, but the native KiFMM
         # evaluator propagates both parts of a complex charge in one pass.
         self.supports_complex_charges = (
-            mode == "modified_helmholtz" and _resolve_backend(self.parameters, self._backend) == "kifmm"
+            mode == "modified_helmholtz" and _resolve_backend(self.parameters, self._backend) in ("kifmm", "tetraleaf")
         )
 
         self.apply_columns = self.apply_adjoint_columns = None
@@ -564,6 +575,10 @@ def make_default_scalar(operator_descriptor, fmm_interface, domain, dual_to_rang
     def evaluate_double_layer(x):
         """Actually evaluate double layer."""
         x_transformed = source_map @ x
+
+        dipoles = getattr(fmm_interface, "evaluate_dipoles", None)
+        if dipoles is not None:
+            return target_map @ dipoles(x_transformed, source_normals) + singular_part @ x
 
         fmm_res1 = fmm_interface.evaluate(source_normals[:, 0] * x_transformed)[:, 1]
         fmm_res2 = fmm_interface.evaluate(source_normals[:, 1] * x_transformed)[:, 2]
@@ -968,6 +983,10 @@ def make_default_scalar_potential(operator_descriptor, fmm_interface, space, par
     def evaluate_double_layer(x):
         """Evaluate the double-layer operator."""
         x_transformed = source_map @ x
+
+        dipoles = getattr(fmm_interface, "evaluate_dipoles", None)
+        if dipoles is not None:
+            return dipoles(x_transformed, source_normals).reshape(1, -1)
 
         fmm0 = fmm_interface.evaluate(source_normals[:, 0] * x_transformed)[:, 1]
         fmm1 = fmm_interface.evaluate(source_normals[:, 1] * x_transformed)[:, 2]

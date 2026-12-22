@@ -256,6 +256,12 @@ def select_fmm_backend(backend="auto"):
             raise ValueError("ExaFMM backend requested but ExaFMM is not available.")
         return "exafmm"
 
+    if backend == "tetraleaf":
+        from bempp_cl.api.fmm.tetraleaf import check_for_tetraleaf
+        if not check_for_tetraleaf():
+            raise ValueError("Tetraleaf requires mpi4py and BEMPP_TETRALEAF_LIBRARY.")
+        return "tetraleaf"
+
     if backend == "kifmm":
         if not _check_for_kifmm():
             raise ValueError("KiFMM backend requested but KiFMM is not available.")

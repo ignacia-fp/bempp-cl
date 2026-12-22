@@ -39,7 +39,7 @@ def _create_assembler(domain, dual_to_range, identifier, parameters, device_inte
         return DenseAssembler(domain, dual_to_range, parameters)
     if identifier == "sparse":
         return SparseAssembler(domain, dual_to_range, parameters)
-    if identifier in ("fmm", "exafmm", "kifmm"):
+    if identifier in ("fmm", "exafmm", "kifmm", "tetraleaf"):
         backend = _requested_fmm_backend(identifier, parameters)
         if not check_for_fmm(backend):
             raise ValueError(
@@ -205,7 +205,7 @@ def select_potential_implementation(space, points, operator_descriptor, device_i
         from bempp_cl.core.dense_potential_assembler import DensePotentialAssembler
 
         return DensePotentialAssembler(space, operator_descriptor, points, device_interface, parameters)
-    elif assembler in ("fmm", "exafmm", "kifmm"):
+    elif assembler in ("fmm", "exafmm", "kifmm", "tetraleaf"):
         from bempp_cl.api.fmm.fmm_assembler import FmmPotentialAssembler
 
         backend = _requested_fmm_backend(assembler, parameters)

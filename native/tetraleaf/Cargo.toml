@@ -1,0 +1,21 @@
+[package]
+name = "bempp-tetraleaf"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mpi = "=0.8.2"
+tetraleaf-exec = { git = "https://github.com/tetracl/tetraleaf.git", rev = "164bcc79aa38aab5ee4a7b01b3e642a6f65928fc" }
+
+[patch.crates-io]
+mpi = { path = "target/mpi-0.8.2" }
+rlst = { git = "https://github.com/ignacia-fp/rlst.git", rev = "8a916036cbb56d2151fcd1cf26b30884c2f8b3fb" }
+
+[features]
+fftw = ["tetraleaf-exec/fftw"]
+
+[workspace]

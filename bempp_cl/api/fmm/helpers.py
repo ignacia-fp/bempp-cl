@@ -185,6 +185,7 @@ def get_local_interaction_operator(
         operator = LinearOperator(shape=(rows, cols), matvec=evaluator, dtype=result_type)
         operator.evaluate_values = evaluator.evaluate_values
         operator.evaluate_batch = evaluator.evaluate_batch
+        operator.evaluate_dipoles = evaluator.evaluate_dipoles
         return operator
 
     elif GLOBAL_PARAMETERS.fmm.near_field_representation in ("evaluate", "cached"):
@@ -203,6 +204,7 @@ def get_local_interaction_operator(
             if hasattr(evaluator, "evaluate_values"):
                 operator.evaluate_values = evaluator.evaluate_values
                 operator.evaluate_batch = evaluator.evaluate_batch
+                operator.evaluate_dipoles = evaluator.evaluate_dipoles
             return operator
         elif device_interface == "opencl":
             evaluator = get_local_interaction_evaluator_opencl(
@@ -263,8 +265,14 @@ def get_local_interaction_evaluator_numba(
                 kernel_parameters, _np.result_type(result_type, charges.dtype),
             )
 
+        def evaluate_dipoles(moments):
+            return _apply_near_dipoles(
+                global_points, neighbours, indptr, moments, radial,
+                kernel_parameters, _np.result_type(result_type, moments.dtype),
+            )
         evaluator.evaluate_values = evaluate_values
         evaluator.evaluate_batch = evaluate_batch
+        evaluator.evaluate_dipoles = evaluate_dipoles
 
     return evaluator
 
@@ -351,6 +359,29 @@ def _apply_near_values(points, neighbours, indptr, charges, radial, options, res
 
 
 @_numba.njit(parallel=True, fastmath=True, error_model="numpy")
+def _apply_near_dipoles(points, neighbours, indptr, moments, radial, options, result_type):
+    """Accumulate source-normal derivatives using a single radial evaluation per pair."""
+    n = points.shape[2]
+    result = _np.empty(points.shape[0] * n, dtype=result_type)
+    for t in _numba.prange(points.shape[0]):
+        for i in range(n):
+            potential = result_type.type(0)
+            for index in range(indptr[t], indptr[t+1]):
+                s = neighbours[index]
+                for j in range(n):
+                    dx = points[t, 0, i] - points[s, 0, j]
+                    dy = points[t, 1, i] - points[s, 1, j]
+                    dz = points[t, 2, i] - points[s, 2, j]
+                    r2 = dx*dx + dy*dy + dz*dz
+                    if r2 != 0.0:
+                        _, derivative = radial(_np.sqrt(r2), options)
+                        moment = moments[s*n+j]
+                        potential -= (derivative/r2)*(dx*moment[0]+dy*moment[1]+dz*moment[2])
+            result[t*n+i] = potential
+    return result
+
+
+@_numba.njit(parallel=True, fastmath=True, error_model="numpy")
 def _apply_near_batch(points, neighbours, indptr, charges, radial, options, result_type):
     """Evaluate the radial kernel once per pair for all densities."""
     n = points.shape[2]
@@ -409,8 +440,14 @@ def get_cached_local_interaction_evaluator(grid_data, local_points, kernel, opti
         dtype = _np.result_type(result_type, charges.dtype)
         return _apply_cached_near_batch(neighbours, indptr, charges, values, block_ids, reversed_blocks, dtype)
 
+    def evaluate_dipoles(moments):
+        dtype = _np.result_type(result_type, moments.dtype)
+        return _apply_cached_near_dipoles(points, neighbours, indptr, moments, factors,
+                                          block_ids, reversed_blocks, dtype)
+
     evaluate.evaluate_values = evaluate_values
     evaluate.evaluate_batch = evaluate_batch
+    evaluate.evaluate_dipoles = evaluate_dipoles
     return evaluate
 
 
@@ -463,6 +500,30 @@ def _apply_cached_near_field(points, neighbours, indptr, charges, values, factor
             result[offset+1] = gx
             result[offset+2] = gy
             result[offset+3] = gz
+    return result
+
+
+@_numba.njit(parallel=True, fastmath=True, error_model="numpy")
+def _apply_cached_near_dipoles(points, neighbours, indptr, moments, factors,
+                                block_ids, reversed_blocks, result_type):
+    """Apply the cached radial derivative to source dipoles."""
+    n = points.shape[2]
+    result = _np.empty(points.shape[0]*n, dtype=result_type)
+    for t in _numba.prange(points.shape[0]):
+        for i in range(n):
+            potential = result_type.type(0)
+            for index in range(indptr[t], indptr[t+1]):
+                s = neighbours[index]
+                block = factors[block_ids[index]]
+                if reversed_blocks[index]:
+                    block = block.T
+                for j in range(n):
+                    dx = points[t, 0, i] - points[s, 0, j]
+                    dy = points[t, 1, i] - points[s, 1, j]
+                    dz = points[t, 2, i] - points[s, 2, j]
+                    moment = moments[s*n+j]
+                    potential -= block[i, j]*(dx*moment[0]+dy*moment[1]+dz*moment[2])
+            result[t*n+i] = potential
     return result
 
 

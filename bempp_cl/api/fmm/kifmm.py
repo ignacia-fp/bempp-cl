@@ -631,6 +631,10 @@ class KifmmInterface(object):
         return res
 
     @classmethod
+    def _backend_options(cls, parameters):
+        return {}
+
+    @classmethod
     def from_grid(
         cls,
         source_grid,
@@ -704,4 +708,5 @@ class KifmmInterface(object):
             native_precision=getattr(parameters.fmm, "kifmm_precision", "double"),
             singular_correction=singular_correction,
             prune_empty=target_grid == source_grid and getattr(parameters.fmm, "kifmm_prune_empty", False),
+            **cls._backend_options(parameters),
         )

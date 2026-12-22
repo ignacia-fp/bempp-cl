@@ -1,0 +1,20 @@
+--- a/src/datatype.rs
++++ b/src/datatype.rs
+@@ -859,2 +858,0 @@
+-        let universe_state = universe_state.as_ref().unwrap();
+-
+@@ -872,0 +871,11 @@
++        // MPI can be initialized by a foreign caller (for example mpi4py).
++        // In that case no Rust UniverseState exists. Query MPI for its main
++        // thread while preserving the original check for Rust-owned MPI.
++        let main_thread = match universe_state.as_ref() {
++            Some(state) => state.main_thread == std::thread::current().id(),
++            None => unsafe {
++                let mut main = 0;
++                crate::ffi::MPI_Is_thread_main(&mut main);
++                main != 0
++            },
++        };
+@@ -874 +883 @@
+-            && universe_state.main_thread != std::thread::current().id()
++            && !main_thread
