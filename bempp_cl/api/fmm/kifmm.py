@@ -336,6 +336,19 @@ class KifmmInterface(object):
         else:
             raise ValueError(f"Unsupported KiFMM mode '{mode}'.")
 
+        # Root-only native FFT trees have no leaf output views. Avoid returning
+        # uninitialised potentials for clouds smaller than ncrit. One level
+        # preserves the direct near interactions without introducing M2L work.
+        if int(ncrit) != ncrit or ncrit < 0 or int(depth) != depth or depth < 0:
+            raise ValueError("KiFMM ncrit and depth must be nonnegative integers.")
+        tree_ncrit, tree_depth = int(ncrit), 0
+        if tree_ncrit and max(self._n_source_points, self._n_target_points) <= tree_ncrit:
+            tree_ncrit, tree_depth = 0, 1
+        elif not tree_ncrit:
+            if depth < 1:
+                raise ValueError("Set positive ncrit or a positive KiFMM depth.")
+            tree_depth = int(depth)
+        self._tree_ncrit, self._tree_depth = tree_ncrit, tree_depth
         self._expansion_order = _np.array([expansion_order], dtype=_np.uintp)
         self._charges = _np.zeros(self._n_source_points, dtype=self._charge_dtype)
         self._inverse_target_perm = None
@@ -380,8 +393,8 @@ class KifmmInterface(object):
                 _ct.c_void_p(self._charges.ctypes.data),
                 self._charges.size,
                 bool(prune_empty),
-                _ct.c_uint64(ncrit),
-                _ct.c_uint64(0),
+                _ct.c_uint64(tree_ncrit),
+                _ct.c_uint64(tree_depth),
                 _ct.c_size_t(32),
             )
 
